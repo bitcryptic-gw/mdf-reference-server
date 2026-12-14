@@ -2,7 +2,7 @@
 <Container version="2">
   <Name>MDF-Server-Prod</Name>
   <Repository>bitcryptic/mdf-reference-server@sha256:38571c38532f97f304533b2a9214a569986e589462ccd1f30294e2e23ca3423b</Repository>
-  <Registry>https://hub.docker.com/r/bitcryptic/mdf-server</Registry>
+  <Registry>https://hub.docker.com/r/bitcryptic/mdf-reference-server</Registry>
   <Network>bridge</Network>
   <MyIP/>
   <MyMAC/>
