@@ -63,6 +63,10 @@ export interface LnbtcRuntime {
   limiter: MintLimiter;
   replay: ReplayStore;
   invoiceExpirySeconds: number;
+  /** Bound on the whole make_invoice exchange (also the 402's worst case). */
+  mintTimeoutMs: number;
+  /** Ceiling on minted-but-live invoices, shared across instances. */
+  maxOutstanding: number;
   breaker: { initialBackoffMs: number; maxBackoffMs: number };
   /**
    * Invoice decoder. Production always uses `decodeBolt11`; the seam exists so
@@ -121,8 +125,16 @@ export function readSecretFile(name: string): string | null {
   }
 }
 
+/**
+ * Required secret, through the same injectable reader `loadConfig` uses.
+ *
+ * Reading the file directly here bypassed the test seam, which meant no test
+ * could ever load a *live* lnbtc runtime: every one either failed validation
+ * first or failed on a missing `/run/secrets/nwc_uri`. The seam exists so a test
+ * can prove the client is wired without root, so it has to be used here too.
+ */
 function requireSecret(name: string, why: string): string {
-  const value = readSecretFile(name);
+  const value = secretReader(name);
   if (!value) {
     throw new Error(
       `mdf-server: ${why} requires the '${name}' secret — mount it at ${secretsDir()}/${name}`
@@ -405,6 +417,7 @@ export function loadConfig(options: LoadOptions | string = "./mdf.yaml"): Loaded
       uri: nwcUri,
       connectTimeoutMs: lightning.nwc.connect_timeout_ms,
       responseTimeoutMs: lightning.nwc.response_timeout_ms,
+      mintTimeoutMs: lightning.nwc.mint_timeout_ms,
     });
     lnbtc = {
       enabled: true,
@@ -425,6 +438,8 @@ export function loadConfig(options: LoadOptions | string = "./mdf.yaml"): Loaded
       }),
       replay: replayStore ?? new MemoryReplayStore(),
       invoiceExpirySeconds: config.payment.max_timeout_seconds,
+      mintTimeoutMs: lightning.nwc.mint_timeout_ms,
+      maxOutstanding: lightning.mint.max_outstanding,
       breaker: {
         initialBackoffMs: lightning.breaker_initial_backoff_seconds * 1000,
         maxBackoffMs: lightning.breaker_max_backoff_seconds * 1000,

@@ -661,4 +661,54 @@ test("rejects the zero address", () => {
   assert(!isValidEip55Address("0x" + "0".repeat(40)), "zero address must be rejected");
 });
 
+test("mint timeout and outstanding cap take their conservative defaults", () => {
+  withTempDir(
+    {
+      pricing: {
+        default: { rails: [{ scheme: "exact", network: LNBTC, asset: "BTC", amount: "1000" }] },
+      },
+      lightning: { enabled: true, node_pubkey: "02" + "ab".repeat(32) },
+      valkey: { url: "redis://mdf-valkey:6379" },
+    },
+    ({ yamlPath }) => {
+      withSecrets({ nwc_uri: `nostr+walletconnect://${"ab".repeat(32)}?relay=wss%3A%2F%2Fr.example&secret=${"cd".repeat(32)}` }, () => {
+        const loaded = loadConfig(yamlPath);
+        assert(loaded.lnbtc !== null, "lnbtc runtime exists");
+        assert(loaded.lnbtc!.mintTimeoutMs === 2000, "mint_timeout_ms defaults to 2000");
+        assert(loaded.lnbtc!.maxOutstanding === 240, "max_outstanding defaults to 240");
+      });
+    }
+  );
+});
+
+test("a mint timeout outside 250..60000 refuses to start", () => {
+  for (const bad of [100, 60001]) {
+    withTempDir(
+      {
+        lightning: { enabled: true, nwc: { mint_timeout_ms: bad } },
+      },
+      ({ yamlPath }) => {
+        withSecrets({}, () => {
+          assertThrows(
+            () => loadConfig(yamlPath),
+            "invalid configuration",
+            `mint_timeout_ms ${bad} must be refused`
+          );
+        });
+      }
+    );
+  }
+});
+
+test("an outstanding cap below 1 refuses to start", () => {
+  withTempDir(
+    { lightning: { enabled: true, mint: { max_outstanding: 0 } } },
+    ({ yamlPath }) => {
+      withSecrets({}, () => {
+        assertThrows(() => loadConfig(yamlPath), "invalid configuration", "max_outstanding 0");
+      });
+    }
+  );
+});
+
 printSummary();
