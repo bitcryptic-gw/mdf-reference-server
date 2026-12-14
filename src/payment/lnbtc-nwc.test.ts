@@ -316,7 +316,7 @@ await test("the client only ever calls make_invoice and get_info", () => {
   // a structural assertion over the source, because "we don't call it today" is
   // exactly the kind of promise that rots.
   const source = readFileSync(new URL("./lnbtc/nwc.ts", import.meta.url), "utf8");
-  const called = [...source.matchAll(/this\.call\("([a-z_]+)"/g)].map((m) => m[1]);
+  const called = [...source.matchAll(/this\.call\(\s*"([a-z_]+)"/g)].map((m) => m[1]);
   eq(
     [...new Set(called)].sort().join(","),
     "get_info,make_invoice",

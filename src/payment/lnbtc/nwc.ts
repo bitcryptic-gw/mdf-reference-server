@@ -24,8 +24,7 @@ import { parseNwcUri, redactNwcUri, type NwcUri } from "./nwc-uri.ts";
 import {
   NWC_REQUEST_KIND,
   RelayError,
-  connectAllRelays,
-  firstResponse,
+  RelayPool,
   signEvent,
   type RelayOptions,
 } from "./relay.ts";
@@ -54,6 +53,12 @@ export interface NwcClientOptions {
   connectTimeoutMs?: number;
   /** Bound on a single wallet round trip. */
   responseTimeoutMs?: number;
+  /**
+   * Bound on the whole `make_invoice` exchange, connect and publish included.
+   * Defaults to connect + response. The 402 sets this to `mint_timeout_ms` so a
+   * stalled hub costs a request milliseconds, not ten seconds.
+   */
+  mintTimeoutMs?: number;
 }
 
 export interface MadeInvoice {
@@ -79,16 +84,21 @@ interface NwcResponse {
 }
 
 /**
- * A single NWC connection, used per call and closed immediately.
+ * A single NWC connection, carrying many calls over pooled relay sockets.
  *
- * Per-call connections keep the failure modes obvious (no half-open socket to
- * reason about) at the cost of a relay handshake per mint — acceptable when a
- * mint happens only on an unpaid 402, and bounded by the timeouts below.
+ * One `RelayPool` lives for the life of the process (created on first use), so a
+ * mint no longer pays a WebSocket handshake to the relay. Each call is its own
+ * REQ subscription on that socket, matched to its own response by request id.
+ *
+ * The client is deliberately tiny and single-purpose: `makeInvoice()` and
+ * `getInfo()`, nothing that can move money.
  */
 export class NwcClient {
   private readonly uri: NwcUri;
   private readonly clientSecretKey: string;
   private readonly options: RelayOptions;
+  private readonly mintTimeoutMs: number | undefined;
+  private pool: RelayPool | null = null;
 
   constructor(options: NwcClientOptions) {
     const parsed = parseNwcUri(options.uri);
@@ -106,6 +116,7 @@ export class NwcClient {
       connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
       responseTimeoutMs: options.responseTimeoutMs ?? DEFAULT_RESPONSE_TIMEOUT_MS,
     };
+    this.mintTimeoutMs = options.mintTimeoutMs;
   }
 
   /** The x-only public key this connection authenticates as (NIP-47). */
@@ -153,11 +164,15 @@ export class NwcClient {
       throw new NwcError("malformed", "invoice expiry must be a positive integer");
     }
 
-    const result = await this.call("make_invoice", {
-      amount: params.amountMsat,
-      description_hash: params.descriptionHash,
-      expiry: params.expirySeconds,
-    });
+    const result = await this.call(
+      "make_invoice",
+      {
+        amount: params.amountMsat,
+        description_hash: params.descriptionHash,
+        expiry: params.expirySeconds,
+      },
+      this.mintTimeoutMs
+    );
 
     const invoice = (result as { invoice?: unknown }).invoice;
     const paymentHash = (result as { payment_hash?: unknown }).payment_hash;
@@ -184,25 +199,41 @@ export class NwcClient {
     };
   }
 
-  /** Publish a request and decode its response. */
-  private async call(method: string, params: Record<string, unknown>): Promise<unknown> {
-    try {
-      // Publish on every relay in the URI and take the first valid answer: Alby
-      // Hub subscribes to all of them, and one silent relay should not strand a
-      // request that the other would have answered.
-      const { connections, errors } = await connectAllRelays(
-        this.uri.relays,
-        this.uri.walletPubkey,
-        this.options
-      );
-      if (connections.length === 0) {
-        throw new RelayError(
-          "unreachable",
-          `no relay answered (${this.uri.relays.length} tried)` +
-            (errors.length > 0 ? `: ${errors[0].message}` : "")
-        );
-      }
+  /** The pool, created on first use and kept for the life of the process. */
+  private relayPool(): RelayPool {
+    if (!this.pool) {
+      this.pool = new RelayPool(this.uri.relays, this.uri.walletPubkey, this.options);
+    }
+    return this.pool;
+  }
 
+  /** Close the relay sockets. Called on shutdown; safe to call twice. */
+  close(): void {
+    this.pool?.close();
+    this.pool = null;
+  }
+
+  /** Relay hosts this client talks to (no URI, no secret), for logs and probes. */
+  get relayHosts(): string[] {
+    return (
+      this.pool?.hosts ??
+      this.uri.relays.map((url) => {
+        try {
+          return new URL(url).host || "relay";
+        } catch {
+          return "relay";
+        }
+      })
+    );
+  }
+
+  /** Publish a request and decode its response. */
+  private async call(
+    method: string,
+    params: Record<string, unknown>,
+    deadlineMs?: number
+  ): Promise<unknown> {
+    try {
       const conversationKey = this.conversationKey();
       const event = signEvent(
         {
@@ -216,14 +247,20 @@ export class NwcClient {
         this.clientSecretKey
       );
 
-      const responseEvent = await firstResponse(connections, event, (candidate) => {
-        const tags = candidate.tags ?? [];
-        const matches = tags.some((tag) => tag[0] === "e" && tag[1] === event.id);
-        const addressedToUs = tags.some(
-          (tag) => tag[0] === "p" && tag[1] === event.pubkey
-        );
-        return matches && addressedToUs;
-      });
+      // One long-lived socket per relay: the request rides the pooled connection
+      // and is matched to its own response by its event id. The accept predicate
+      // is the last gate — a response must name our request and be addressed to
+      // us, whatever the framing said.
+      const responseEvent = await this.relayPool().request(
+        event,
+        (candidate) => {
+          const tags = candidate.tags ?? [];
+          const matches = tags.some((tag) => tag[0] === "e" && tag[1] === event.id);
+          const addressedToUs = tags.some((tag) => tag[0] === "p" && tag[1] === event.pubkey);
+          return matches && addressedToUs;
+        },
+        deadlineMs
+      );
 
       let payload: NwcResponse;
       try {
