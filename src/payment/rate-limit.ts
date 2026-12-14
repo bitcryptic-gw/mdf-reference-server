@@ -1,12 +1,13 @@
 /**
- * Invoice-mint rate limiting (scope item 11).
+ * Invoice-mint rate limiting: the per-client half.
  *
  * Minting a BOLT11 invoice costs receiver-node resources, and every 402 on a
- * lightning route mints one. Two buckets guard it:
+ * lightning route mints one. Two ceilings guard it, and they live in different
+ * places on purpose:
  *
- *   - **global** (default 180/min, burst 60) — a ceiling on total minting;
- *   - **per client** (default 24/min, burst 8) — so one caller cannot spend the
- *     global budget.
+ *   - **global** (default 180/min, burst 60) — in Valkey, shared across every
+ *     instance settling for the receiver (`mint-budget.ts`);
+ *   - **per client** (default 24/min, burst 8) — here, per instance.
  *
  * Numbers are sized against the monitoring load: two Kuma `lnbtc offered`
  * probes at one per 5 minutes are 0.4 mints/min, 0.2% of the global bucket, and
@@ -132,40 +133,25 @@ export class KeyedBuckets {
   }
 }
 
-export interface MintLimiterOptions {
-  global: BucketOptions;
-  perClient: BucketOptions;
-}
-
 /**
- * The two-bucket gate around invoice minting. Global is checked first: when the
- * whole deployment is at its ceiling, a per-client refusal would be a misleading
- * explanation of the same condition.
+ * The per-client mint gate.
+ *
+ * Global-ness moved to Valkey (`mint-budget.ts`): this class is deliberately
+ * instance-local, because it exists to stop one caller spending the shared
+ * budget. A shared per-client counter would let any single noisy client stop
+ * invoice minting for everyone, which is the failure mode it prevents.
  */
-export class MintLimiter {
-  private readonly global: TokenBucket;
+export class ClientMintLimiter {
   private readonly clients: KeyedBuckets;
 
-  constructor(options: MintLimiterOptions, nowMs: number = Date.now()) {
-    this.global = new TokenBucket(options.global, nowMs);
-    this.clients = new KeyedBuckets(options.perClient);
+  constructor(options: BucketOptions, nowMs: number = Date.now()) {
+    // Validate eagerly, so a bad config refuses startup rather than every request.
+    new TokenBucket(options, nowMs);
+    this.clients = new KeyedBuckets(options);
   }
 
   tryTake(clientKey: string, nowMs: number = Date.now()): TakeResult {
-    const global = this.global.take(nowMs);
-    if (!global.ok) {
-      return { ok: false, scope: "global", retryAfterSeconds: global.retryAfterSeconds };
-    }
-    const client = this.clients.take(clientKey, nowMs);
-    if (!client.ok) {
-      return { ok: false, scope: "client", retryAfterSeconds: client.retryAfterSeconds };
-    }
-    return { ok: true };
-  }
-
-  /** Available global tokens (tests/diagnostics). */
-  globalAvailable(nowMs: number = Date.now()): number {
-    return this.global.available(nowMs);
+    return this.clients.take(clientKey, nowMs);
   }
 
   clientCount(): number {
@@ -173,7 +159,5 @@ export class MintLimiter {
   }
 }
 
-export const DEFAULT_MINT_LIMITS: MintLimiterOptions = {
-  global: { capacity: 60, perMinute: 180 },
-  perClient: { capacity: 8, perMinute: 24 },
-};
+/** Per-client defaults: 8 burst, 24 per minute. */
+export const DEFAULT_CLIENT_MINT_LIMITS: BucketOptions = { capacity: 8, perMinute: 24 };

@@ -20,7 +20,9 @@ import type { PaymentRequirement, PriceEntryConfig, RequirementContext } from ".
 import { buildEip155Requirement, buildLnbtcRequirement, isLnbtcNetwork } from "./rails.ts";
 import { computeRequestHash, type BindingInput } from "./lnbtc/binding.ts";
 import { decodeBolt11 } from "./lnbtc/bolt11.ts";
-import type { MintLimiter } from "./rate-limit.ts";
+import type { ClientMintLimiter } from "./rate-limit.ts";
+import type { MintBudget } from "./lnbtc/mint-budget.ts";
+import { randomBytes } from "node:crypto";
 import type { LnbtcGate } from "./lnbtc/availability.ts";
 import type { MintMetrics } from "./lnbtc/metrics.ts";
 import { NwcError } from "./lnbtc/nwc.ts";
@@ -34,6 +36,8 @@ export type OmitReason =
   | "lnbtc_degraded"
   | "mint_breaker_open"
   | "mint_rate_limited"
+  | "mint_capacity"
+  | "mint_budget_unavailable"
   | "mint_timeout"
   | "mint_failed"
   | "invalid_rail";
@@ -64,7 +68,10 @@ export interface BuildOffersOptions {
   /** Undefined when NWC is not configured. */
   lnbtc?: {
     gate: LnbtcGate;
-    limiter: MintLimiter;
+    /** Per-client bucket, in memory. */
+    limiter: ClientMintLimiter;
+    /** Shared global bucket and outstanding-invoice cap. */
+    budget: MintBudget;
     clientKey: string;
     /**
      * The invoice breaker, when one is running. While it is open no mint is
@@ -143,11 +150,52 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
     const amountMsat = Number(rail.amount);
     const hash = computeRequestHash(options.binding);
 
-    const budget = lnbtc.limiter.tryTake(lnbtc.clientKey, options.nowMs ?? Date.now());
-    if (!budget.ok) {
+    const nowMs = options.nowMs ?? Date.now();
+
+    // Cheap local refusal first: one caller's burst must not reach the wallet,
+    // and it must not spend a shared token either.
+    const client = lnbtc.limiter.tryTake(lnbtc.clientKey, nowMs);
+    if (!client.ok) {
       lnbtc.metrics?.recordOmission("rate_limited");
       omitted.push({ network: rail.network, reason: "mint_rate_limited" });
-      retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, budget.retryAfterSeconds ?? 1);
+      retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, client.retryAfterSeconds ?? 1);
+      continue;
+    }
+
+    // Shared global ceiling. Unreachable store = no mint: an unverifiable
+    // budget is not a budget, and this is the same fail-closed posture as the
+    // replay store.
+    const global = await lnbtc.budget.takeGlobal();
+    if (global === "unavailable") {
+      lnbtc.metrics?.recordOmission("capacity");
+      omitted.push({ network: rail.network, reason: "mint_budget_unavailable" });
+      retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 5);
+      continue;
+    }
+    if (global === "limited") {
+      lnbtc.metrics?.recordOmission("capacity");
+      omitted.push({ network: rail.network, reason: "mint_capacity" });
+      retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 1);
+      continue;
+    }
+
+    // Outstanding-invoice ceiling, shared: this is what keeps a crawl from
+    // filling the receiver node's pending store.
+    const handle = randomBytes(8).toString("hex");
+    // The slot lives a minute past the invoice so it cannot be released while
+    // the invoice is still payable.
+    const expiresAtMs = nowMs + options.ctx.maxTimeoutSeconds * 1000 + 60_000;
+    const reserved = await lnbtc.budget.reserve(handle, expiresAtMs);
+    if (reserved === "unavailable") {
+      lnbtc.metrics?.recordOmission("capacity");
+      omitted.push({ network: rail.network, reason: "mint_budget_unavailable" });
+      retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 5);
+      continue;
+    }
+    if (reserved === "capacity") {
+      lnbtc.metrics?.recordOmission("capacity");
+      omitted.push({ network: rail.network, reason: "mint_capacity" });
+      retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 30);
       continue;
     }
 
@@ -172,6 +220,8 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
     }
 
     if (minted === null) {
+      // Free the slot now rather than at its expiry: no invoice exists.
+      void lnbtc.budget.release(handle);
       // A failed mint is a real backend failure, not just this request's bad
       // luck: feed the breaker so the next 402 does not pay for it again.
       if (failure === "timeout") lnbtc.metrics?.recordTimeout();
@@ -193,6 +243,11 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
       });
       continue;
     }
+
+    // Name the slot after the invoice so a settlement can free it early. Not
+    // awaited: a slow store must not add itself to the 402's latency, and an
+    // adopt that never lands only costs one slot until its expiry.
+    void lnbtc.budget.adopt(handle, minted.paymentHash);
 
     lnbtc.metrics?.recordMint();
     lnbtc.breaker?.recordSuccess();

@@ -140,6 +140,7 @@ export async function buildOfferFor(
         ? {
             gate: loaded.lnbtc.gate,
             limiter: loaded.lnbtc.limiter,
+            budget: loaded.lnbtc.budget,
             clientKey: request.clientKey,
             ...(loaded.lnbtc.breakerRuntime ? { breaker: loaded.lnbtc.breakerRuntime } : {}),
             mintTimeoutMs: loaded.lnbtc.mintTimeoutMs,
@@ -452,6 +453,11 @@ async function verifyLnbtc(args: {
   );
   if (claim === "duplicate") return { status: "rejected", reason: "replay_rejected" };
   if (claim === "unavailable") return { status: "error", reason: "payment_unavailable" };
+
+  // The invoice is settled, so its outstanding slot is no longer needed. Best
+  // effort by design: the slot self-expires a minute past the invoice, and a
+  // store that fails here must not fail a payment that already succeeded.
+  void rt.budget?.release(decoded.paymentHash);
 
   return {
     status: "approved",

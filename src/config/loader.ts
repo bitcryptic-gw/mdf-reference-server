@@ -44,7 +44,9 @@ import type { TokenStore } from "../auth/token-store.ts";
 import { ValkeyTokenStore, MemoryTokenStore } from "../auth/token-store.ts";
 import { NwcClient } from "../payment/lnbtc/nwc.ts";
 import { LnbtcGate } from "../payment/lnbtc/availability.ts";
-import { MintLimiter } from "../payment/rate-limit.ts";
+import { ClientMintLimiter } from "../payment/rate-limit.ts";
+import { ValkeyMintBudget, MemoryMintBudget, type MintBudget } from "../payment/lnbtc/mint-budget.ts";
+import { ValkeyClient } from "../payment/lnbtc/valkey.ts";
 import { MintMetrics } from "../payment/lnbtc/metrics.ts";
 import { FacilitatorPool as Pool } from "../payment/facilitator.ts";
 import type { LightningBreaker } from "../payment/breaker.ts";
@@ -61,7 +63,9 @@ export interface LnbtcRuntime {
   payeePubkey: string | null;
   client: NwcClient;
   gate: LnbtcGate;
-  limiter: MintLimiter;
+  limiter: ClientMintLimiter;
+  /** Shared global budget and outstanding-invoice cap. */
+  budget: MintBudget;
   replay: ReplayStore;
   invoiceExpirySeconds: number;
   /** Five-minute mint counters for `/health`; per process. */
@@ -429,16 +433,35 @@ export function loadConfig(options: LoadOptions | string = "./mdf.yaml"): Loaded
       client,
       // Starts degraded; index.ts runs the automated check and applies the result.
       gate: new LnbtcGate({ enabled: true }),
-      limiter: new MintLimiter({
-        global: {
+      limiter: new ClientMintLimiter({
+        capacity: lightning.mint.per_client_burst,
+        perMinute: lightning.mint.per_client_per_minute,
+      }),
+      budget: (() => {
+        const budgetOptions = {
           capacity: lightning.mint.global_burst,
           perMinute: lightning.mint.global_per_minute,
-        },
-        perClient: {
-          capacity: lightning.mint.per_client_burst,
-          perMinute: lightning.mint.per_client_per_minute,
-        },
-      }),
+          maxOutstanding: lightning.mint.max_outstanding,
+        };
+        if (!config.valkey) {
+          log(
+            "[mdf:config] lightning.enabled without a Valkey store: the global mint budget and the " +
+              "outstanding-invoice cap are per process, not shared across instances."
+          );
+          return new MemoryMintBudget(budgetOptions);
+        }
+        const { host, port } = parseValkeyUrl(config.valkey.url);
+        return new ValkeyMintBudget(
+          new ValkeyClient({
+            host,
+            port,
+            password: valkeyPassword,
+            connectTimeoutMs: config.valkey.connect_timeout_ms,
+            commandTimeoutMs: config.valkey.command_timeout_ms,
+          }),
+          budgetOptions
+        );
+      })(),
       replay: replayStore ?? new MemoryReplayStore(),
       metrics: new MintMetrics(),
       invoiceExpirySeconds: config.payment.max_timeout_seconds,

@@ -13,9 +13,9 @@
 
 import { isTrustedProxy, normaliseIp, resolveClientKey } from "./client-key.ts";
 import {
-  DEFAULT_MINT_LIMITS,
+  DEFAULT_CLIENT_MINT_LIMITS,
   KeyedBuckets,
-  MintLimiter,
+  ClientMintLimiter,
   TokenBucket,
 } from "./rate-limit.ts";
 
@@ -157,38 +157,20 @@ test("the per-client bucket isolates clients", () => {
   eq(buckets.take("b", 0).ok, true, "b is unaffected");
 });
 
-test("the global bucket is checked first and refuses everyone", () => {
-  const limiter = new MintLimiter(
-    { global: { capacity: 2, perMinute: 60 }, perClient: { capacity: 5, perMinute: 60 } },
-    0
-  );
-  eq(limiter.tryTake("a", 0).ok, true, "1");
-  eq(limiter.tryTake("b", 0).ok, true, "2");
-  const refused = limiter.tryTake("c", 0);
-  eq(refused.ok, false, "global ceiling");
-  eq(refused.scope, "global", "reports which ceiling");
-});
-
-test("a client that exhausts its own bucket does not touch the global ceiling", () => {
-  const limiter = new MintLimiter(
-    { global: { capacity: 10, perMinute: 60 }, perClient: { capacity: 1, perMinute: 60 } },
-    0
-  );
+test("one client exhausting its bucket leaves other clients minting", () => {
+  const limiter = new ClientMintLimiter({ capacity: 1, perMinute: 60 }, 0);
   eq(limiter.tryTake("noisy", 0).ok, true, "first");
   const refused = limiter.tryTake("noisy", 0);
   eq(refused.ok, false, "own bucket");
-  eq(refused.scope, "client", "client scope");
   eq(limiter.tryTake("quiet", 0).ok, true, "another client still mints");
 });
 
-test("the defaults keep Kuma probes under 10% of both budgets", () => {
+test("the per-client default keeps Kuma probes under 10% of one client's budget", () => {
   // Two monitors at one probe per 5 minutes = 0.4/min; at 60 s cadence = 2/min.
-  const globalShare = 2 / DEFAULT_MINT_LIMITS.global.perMinute;
-  const clientShare = 2 / DEFAULT_MINT_LIMITS.perClient.perMinute;
-  assert(globalShare < 0.1, `global share ${globalShare}`);
+  const clientShare = 2 / DEFAULT_CLIENT_MINT_LIMITS.perMinute;
   assert(clientShare < 0.1, `client share ${clientShare}`);
-  eq(DEFAULT_MINT_LIMITS.global.perMinute, 180, "global/min");
-  eq(DEFAULT_MINT_LIMITS.perClient.perMinute, 24, "per-client/min");
+  eq(DEFAULT_CLIENT_MINT_LIMITS.perMinute, 24, "per-client/min");
+  eq(DEFAULT_CLIENT_MINT_LIMITS.capacity, 8, "per-client burst");
 });
 
 test("the keyed bucket map stays bounded under a wide scan", () => {

@@ -26,6 +26,7 @@ import { join } from "path";
 import { handleRequest } from "./router.ts";
 import { FacilitatorPool } from "./payment/facilitator.ts";
 import { LnbtcGate } from "./payment/lnbtc/availability.ts";
+import { MemoryMintBudget } from "./payment/lnbtc/mint-budget.ts";
 import { MemoryTokenStore, validateToken } from "./auth/token-store.ts";
 import type { LoadedConfig, LnbtcRuntime } from "./config/loader.ts";
 
@@ -117,6 +118,7 @@ function makeLnbtc(mode: "available" | "rate_limited" | "degraded"): LnbtcRuntim
       tryTake: () =>
         mode === "rate_limited" ? { ok: false, retryAfterSeconds: 7 } : { ok: true },
     },
+    budget: new MemoryMintBudget({ capacity: 60, perMinute: 180, maxOutstanding: 240 }),
     replay: { claim: async () => "claimed", health: async () => "ok", close: () => {} },
     invoiceExpirySeconds: 300,
     metrics: { recordMint: () => {}, recordTimeout: () => {}, recordOmission: () => {}, snapshot: () => ({}) },

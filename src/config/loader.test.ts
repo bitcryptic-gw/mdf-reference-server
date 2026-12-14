@@ -27,6 +27,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import yaml from "js-yaml";
 import { loadConfig, setSecretReaderForTests, buildMdfJsonFor } from "./loader.ts";
+import { ValkeyMintBudget } from "../payment/lnbtc/mint-budget.ts";
 import { isValidEip55Address, toEip55Checksum } from "./wallet.ts";
 
 // Valid EIP-55 checksummed wallets for priced fixtures. The strict validator
@@ -707,6 +708,33 @@ test("an outstanding cap below 1 refuses to start", () => {
       withSecrets({}, () => {
         assertThrows(() => loadConfig(yamlPath), "invalid configuration", "max_outstanding 0");
       });
+    }
+  );
+});
+
+test("the global mint budget is shared through Valkey, not per instance", () => {
+  withTempDir(
+    {
+      pricing: {
+        default: { rails: [{ scheme: "exact", network: LNBTC, asset: "BTC", amount: "1000" }] },
+      },
+      lightning: { enabled: true, node_pubkey: "02" + "ab".repeat(32) },
+      valkey: { url: "redis://mdf-valkey:6379" },
+    },
+    ({ yamlPath }) => {
+      withSecrets(
+        {
+          nwc_uri: `nostr+walletconnect://${"ab".repeat(32)}?relay=wss%3A%2F%2Fr.example&secret=${"cd".repeat(32)}`,
+          valkey_password: "pw",
+        },
+        () => {
+          const loaded = loadConfig(yamlPath);
+          assert(
+            loaded.lnbtc!.budget instanceof ValkeyMintBudget,
+            "the budget must be the shared implementation when a store is configured"
+          );
+        }
+      );
     }
   );
 });

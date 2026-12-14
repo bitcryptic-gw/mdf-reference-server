@@ -13,7 +13,8 @@
 
 import { LnbtcGate } from "../payment/lnbtc/availability.ts";
 import { buildOffers } from "../payment/offers.ts";
-import { MintLimiter } from "../payment/rate-limit.ts";
+import { ClientMintLimiter } from "../payment/rate-limit.ts";
+import { MemoryMintBudget } from "../payment/lnbtc/mint-budget.ts";
 import type { PriceEntryConfig, RequirementContext } from "../payment/rails.ts";
 import { buildMdfJson, type MdfJsonInput } from "./mdf-json.ts";
 
@@ -149,10 +150,8 @@ await test("a degraded lnbtc rail stays DECLARED, and is only omitted from accep
     binding: { method: "GET", url: "https://mdf-demo.bitcryptic.com/showcase/dual-rail", boundHeaders: ["accept"] },
     lnbtc: {
       gate,
-      limiter: new MintLimiter(
-        { global: { capacity: 10, perMinute: 60 }, perClient: { capacity: 10, perMinute: 60 } },
-        0
-      ),
+      limiter: new ClientMintLimiter({ capacity: 10, perMinute: 60 }, 0),
+      budget: new MemoryMintBudget({ capacity: 10, perMinute: 60, maxOutstanding: 240 }),
       clientKey: "203.0.113.9",
       mint: async () => ({ invoice: "lnbc200n1px", paymentHash: "aa".repeat(32) }),
     },
@@ -168,10 +167,7 @@ await test("a rate-limited lnbtc rail stays DECLARED, and is only omitted from a
   const json = doc(true);
   eq(sectionRails(json, "/showcase/**").length, 2, "declared");
 
-  const limiter = new MintLimiter(
-    { global: { capacity: 10, perMinute: 60 }, perClient: { capacity: 1, perMinute: 1 } },
-    0
-  );
+  const limiter = new ClientMintLimiter({ capacity: 1, perMinute: 1 }, 0);
   limiter.tryTake("203.0.113.9", 0); // spend the only token
 
   const entry: PriceEntryConfig = {
@@ -191,6 +187,7 @@ await test("a rate-limited lnbtc rail stays DECLARED, and is only omitted from a
         return g;
       })(),
       limiter,
+      budget: new MemoryMintBudget({ capacity: 10, perMinute: 60, maxOutstanding: 240 }),
       clientKey: "203.0.113.9",
       mint: async () => ({ invoice: "lnbc200n1px", paymentHash: "aa".repeat(32) }),
     },
