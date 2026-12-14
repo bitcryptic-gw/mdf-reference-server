@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.3.1 — a cheap and bounded lnbtc mint path
+
+Server-only release: no spec change. Every unpaid challenge still gets a fresh
+BOLT11 invoice bound to the request, exactly as `exact`/`lnbtc` requires. What
+changed is what one unpaid request costs, and what happens when the wallet
+misbehaves.
+
+Measured on the demo (Sydney egress, `mdf-lnbtc-mint-on-intent-phase1-2026-12-14`):
+the `lnbtc` 402 went from a 1,774 ms median to the numbers in the Phase 2
+acceptance record. The relay hop was ~1.6 s of that; the rest was a per-mint
+WebSocket handshake and the response timeout being 10 s.
+
+### Added
+
+- **Pooled relay connections.** One long-lived WebSocket per relay per process,
+  ported from `bitcryptic-gw/x402tip` at `db26969`. Each request is its own REQ
+  subscription filtered to its own event id and closed when answered or expired;
+  responses are routed by request id before the signature check, the `p`-tag
+  predicate and decryption. Every relay is still dialled in parallel, the first
+  open connection publishes and the first valid response wins, reconnect backoff
+  is 250 ms doubling to 8 s, and in-flight requests are capped at 16.
+  (`src/payment/lnbtc/relay.ts`)
+- **`lightning.nwc.mint_timeout_ms`** (default `2000`, range 250–60000): a bound
+  on the whole `make_invoice` exchange, enforced inside the pool *and* around the
+  call in the offer builder, so it survives a future invoice backend. On expiry
+  the rail is omitted, the event is counted, and any late invoice is discarded —
+  never stored, never offered.
+- **`lightning.mint.max_outstanding`** (default `240`, shared across instances):
+  the ceiling on minted-but-live invoices. Reservations are pruned at the
+  invoice's expiry, adopted to their payment hash after a successful mint, and
+  released at settlement. 240 is ~80 s of the global budget at full rate and
+  twice what one client can reach inside the 300 s expiry.
+- **The global mint budget is shared through Valkey**, so two instances enforce
+  one ceiling instead of two. The per-client bucket stays in process memory: it
+  is a per-caller DoS guard, and sharing it would let one caller suppress
+  everyone. Fail closed — an unreachable store or a script error omits the rail.
+  Keys `mdf:lnbtc:mint_budget` and `mdf:lnbtc:outstanding`, one `EVAL` each.
+- **`lnbtc` in the attempt log** on every priced request: `offered`,
+  `omitted_timeout`, `omitted_capacity`, `omitted_rate_limited`,
+  `omitted_degraded`, `omitted_error`, `not_offered_route`.
+- **Mint counters in `/health`**: `mints_5m`, `mint_timeouts_5m`, `omitted_5m` by
+  reason, `outstanding`, `max_outstanding`, `breaker`. Counts only — no secrets,
+  no invoices, no client addresses.
+- **`src/config/validate.ts`**: validate a candidate `mdf.yaml` with the server's
+  own loader, without starting it. `bun run src/config/validate.ts <path>`.
+- **`deploy/nwc-relay-filter.sh`**: rewrite an NWC URI to name exactly one relay,
+  in place, preserving mode and owner, never printing the URI. Ported from
+  x402tip; refuses anything it cannot rebuild safely.
+- **`deploy/RUNBOOK-0.3.1.md`**: the relay choice, the ACL grant, the new
+  connections, the URI swap, the recreate order and the rollback.
+
+### Changed
+
+- **Mint failures feed the invoice breaker.** A timeout or error from
+  `make_invoice` calls `recordFailure`, so the next 402 does not pay the same
+  timeout; a successful mint closes it. The breaker's probe now proves recovery
+  with **one probe mint**, not `get_info` alone: `get_info` is a trivial reply
+  that a stalled wallet still answers, so closing on it would flap the rail.
+  The probe invoice is only created while the breaker is open.
+- **`/health` agrees with the 402.** An open breaker now reports the rail as
+  `degraded` in `rails[]` and in the new `lnbtc` block, instead of `ok` while
+  every offer omitted it.
+- `requireSecret()` reads through the injectable secret reader, so a test can
+  load a live lnbtc runtime without root. No production behaviour change.
+
+### Fixed
+
+- The `<Registry>` link in `deploy/reference/*.xml` named the Docker Hub repo
+  deleted in #106; it now points at `bitcryptic/mdf-reference-server`.
+
 ## 0.3.0 — x402 v2, spec 0.3.1
 
 The payment layer is rewritten for x402 v2. This is a **hard cut**: there is no

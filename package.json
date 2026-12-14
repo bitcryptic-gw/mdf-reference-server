@@ -1,6 +1,6 @@
 {
   "name": "mdf-server",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "MDF \u2014 Markdown First reference implementation",
   "type": "module",
   "scripts": {
@@ -27,11 +27,13 @@
     "test:source-bytes": "bun run src/source-bytes.test.ts",
     "test:router": "bun run src/router.test.ts",
     "test:health": "bun run src/health.test.ts",
-    "test": "bun run test:config && bun run test:assets && bun run test:mdf-json && bun run test:rails && bun run test:402 && bun run test:402v2 && bun run test:offers && bun run test:payment && bun run test:breaker && bun run test:facilitator && bun run test:ratelimit && bun run test:lnbtc && bun run test:lnbtc-nwc && bun run test:nwc-transport && bun run test:nwc-pool && bun run test:mint-metrics && bun run test:lnbtc-probe && bun run test:mint-budget && bun run test:lnbtc-avail && bun run test:token-store && bun run test:attempt-log && bun run test:handler && bun run test:source-bytes && bun run test:router && bun run test:health",
+    "test": "bun run test:config && bun run test:assets && bun run test:mdf-json && bun run test:rails && bun run test:402 && bun run test:402v2 && bun run test:offers && bun run test:payment && bun run test:breaker && bun run test:facilitator && bun run test:ratelimit && bun run test:lnbtc && bun run test:lnbtc-nwc && bun run test:nwc-transport && bun run test:nwc-pool && bun run test:mint-metrics && bun run test:lnbtc-probe && bun run test:mint-budget && bun run test:validate-config && bun run test:relay-filter && bun run test:lnbtc-avail && bun run test:token-store && bun run test:attempt-log && bun run test:handler && bun run test:source-bytes && bun run test:router && bun run test:health",
     "test:payment": "bun run src/payment/payment.test.ts",
     "test:mint-metrics": "bun run src/payment/lnbtc-metrics.test.ts",
     "test:lnbtc-probe": "bun run src/payment/lnbtc-probe.test.ts",
-    "test:mint-budget": "bun run src/payment/lnbtc-mint-budget.test.ts"
+    "test:mint-budget": "bun run src/payment/lnbtc-mint-budget.test.ts",
+    "test:validate-config": "bun run src/config/validate.test.ts",
+    "test:relay-filter": "bun run src/deploy-nwc-relay-filter.test.ts"
   },
   "dependencies": {
     "@noble/ciphers": "2.4.0",
