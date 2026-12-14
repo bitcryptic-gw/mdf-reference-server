@@ -19,7 +19,7 @@ and changed nothing else.
 | thing | value |
 |---|---|
 | Image | `bitcryptic/mdf-reference-server:0.3.1-rc.1` |
-| Image digest | `sha256:<pin after the build; recorded in the libby event record>` |
+| Image digest | `sha256:b03776aad6976e0812077d75d28abf57c87ddc50e5482ee7deab971a6498ba65` (multi-arch index; amd64 `sha256:6f58a49f…`, arm64 `sha256:7e5e6ae2…`) |
 | Rollback image | `bitcryptic/mdf-reference-server@sha256:60afaa2732304116369ae761009a0ca00f69c65c6c4054da723ad9f3a6815e44` (0.3.0) |
 | Hosts | `mdf-server-syd` (unraid-syd, tailnet 100.83.122.107), `MDF-Server-Prod` (unraid-public, tailnet `mdf-server-prod`, 100.126.109.83) |
 | Relay | `x402tip-relay-syd` on unraid-syd (already exists for x402tip), tailnet node, tcp:7777 |
