@@ -42,6 +42,15 @@ export type OmitReason =
   | "mint_failed"
   | "invalid_rail";
 
+/** How the lnbtc rail behaved on this request, for the attempt log. */
+export type LnbtcAttemptOutcome =
+  | "offered"
+  | "omitted_timeout"
+  | "omitted_capacity"
+  | "omitted_rate_limited"
+  | "omitted_degraded"
+  | "omitted_error";
+
 export interface Offer {
   accepts: PaymentRequirement[];
   omitted: Array<{ network: string; reason: OmitReason }>;
@@ -51,6 +60,32 @@ export interface Offer {
   retryAfterSeconds?: number;
   /** Binding actually used for the lnbtc rail, when one was minted. */
   binding?: { requestHash: string; headers: string[] };
+  /**
+   * Present only when the entry declares an lnbtc rail. The router adds
+   * `not_offered_route` when it is absent, so "this path is not priced in
+   * bitcoin" and "bitcoin was offered" never look the same in the log.
+   */
+  lnbtc?: { outcome: LnbtcAttemptOutcome; reason?: OmitReason };
+}
+
+/** Coarse outcome for the attempt log, from the fine-grained omission reason. */
+export function lnbtcOutcomeFor(reason: OmitReason): LnbtcAttemptOutcome {
+  switch (reason) {
+    case "mint_timeout":
+      return "omitted_timeout";
+    case "mint_capacity":
+    case "mint_budget_unavailable":
+      return "omitted_capacity";
+    case "mint_rate_limited":
+      return "omitted_rate_limited";
+    case "lnbtc_degraded":
+    case "mint_breaker_open":
+      return "omitted_degraded";
+    case "lnbtc_disabled":
+    case "mint_failed":
+    case "invalid_rail":
+      return "omitted_error";
+  }
 }
 
 export interface MintInvoice {
@@ -115,6 +150,11 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
   const omitted: Offer["omitted"] = [];
   let retryAfterSeconds: number | undefined;
   let binding: Offer["binding"];
+  let lnbtcStatus: Offer["lnbtc"];
+  /** Record both the fine-grained omission and its coarse log outcome. */
+  const note = (reason: OmitReason) => {
+    lnbtcStatus = { outcome: lnbtcOutcomeFor(reason), reason };
+  };
 
   for (const rail of options.entry.rails) {
     if (!isLnbtcNetwork(rail.network)) {
@@ -130,11 +170,13 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
     // ---- lnbtc ----
     const lnbtc = options.lnbtc;
     if (!lnbtc) {
+      note("lnbtc_disabled");
       omitted.push({ network: rail.network, reason: "lnbtc_disabled" });
       continue;
     }
     if (!lnbtc.gate.canOffer()) {
       lnbtc.metrics?.recordOmission("degraded");
+      note("lnbtc_degraded");
       omitted.push({ network: rail.network, reason: "lnbtc_degraded" });
       continue;
     }
@@ -142,6 +184,7 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
       // The wallet already failed a mint recently. Trying again on every unpaid
       // request is exactly the cost this breaker exists to stop.
       lnbtc.metrics?.recordOmission("degraded");
+      note("mint_breaker_open");
       omitted.push({ network: rail.network, reason: "mint_breaker_open" });
       retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 1);
       continue;
@@ -157,6 +200,7 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
     const client = lnbtc.limiter.tryTake(lnbtc.clientKey, nowMs);
     if (!client.ok) {
       lnbtc.metrics?.recordOmission("rate_limited");
+      note("mint_rate_limited");
       omitted.push({ network: rail.network, reason: "mint_rate_limited" });
       retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, client.retryAfterSeconds ?? 1);
       continue;
@@ -168,12 +212,14 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
     const global = await lnbtc.budget.takeGlobal();
     if (global === "unavailable") {
       lnbtc.metrics?.recordOmission("capacity");
+      note("mint_budget_unavailable");
       omitted.push({ network: rail.network, reason: "mint_budget_unavailable" });
       retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 5);
       continue;
     }
     if (global === "limited") {
       lnbtc.metrics?.recordOmission("capacity");
+      note("mint_capacity");
       omitted.push({ network: rail.network, reason: "mint_capacity" });
       retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 1);
       continue;
@@ -188,12 +234,14 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
     const reserved = await lnbtc.budget.reserve(handle, expiresAtMs);
     if (reserved === "unavailable") {
       lnbtc.metrics?.recordOmission("capacity");
+      note("mint_budget_unavailable");
       omitted.push({ network: rail.network, reason: "mint_budget_unavailable" });
       retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 5);
       continue;
     }
     if (reserved === "capacity") {
       lnbtc.metrics?.recordOmission("capacity");
+      note("mint_capacity");
       omitted.push({ network: rail.network, reason: "mint_capacity" });
       retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 30);
       continue;
@@ -237,10 +285,9 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
         },
         ...(options.path ? [{ path: options.path }] : [])
       );
-      omitted.push({
-        network: rail.network,
-        reason: failure === "timeout" ? "mint_timeout" : "mint_failed",
-      });
+      const reason: OmitReason = failure === "timeout" ? "mint_timeout" : "mint_failed";
+      note(reason);
+      omitted.push({ network: rail.network, reason });
       continue;
     }
 
@@ -249,6 +296,7 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
     // adopt that never lands only costs one slot until its expiry.
     void lnbtc.budget.adopt(handle, minted.paymentHash);
 
+    lnbtcStatus = { outcome: "offered" };
     lnbtc.metrics?.recordMint();
     lnbtc.breaker?.recordSuccess();
 
@@ -286,5 +334,6 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
     allUnavailable: accepts.length === 0,
     ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
     ...(binding ? { binding } : {}),
+    ...(lnbtcStatus ? { lnbtc: lnbtcStatus } : {}),
   };
 }
