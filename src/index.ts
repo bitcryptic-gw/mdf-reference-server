@@ -24,6 +24,8 @@ import { emitEvent } from "./feed/events.ts";
 import { handleRequest } from "./router.ts";
 import { startLnbtc, checkNwcConnection } from "./payment/lnbtc/availability.ts";
 import { LightningBreaker, type LightningFailure } from "./payment/breaker.ts";
+import { probeNwcAndMint } from "./payment/lnbtc/probe.ts";
+import { createHash } from "node:crypto";
 import { SERVER_VERSION } from "./version.ts";
 
 // ---------------------------------------------------------------------------
@@ -52,6 +54,15 @@ const dashboardPort = DASHBOARD_PORT_OVERRIDE ?? loaded.config.dashboard.port;
 // ---------------------------------------------------------------------------
 
 const log = (message: string) => console.warn(message);
+
+/**
+ * The probe invoice's description hash. Fixed on purpose: the invoice is never
+ * offered, so it needs no binding, and each probe still gets a fresh payment
+ * hash from the wallet (a new preimage), which is what the scheme requires.
+ */
+const PROBE_DESCRIPTION_HASH = createHash("sha256")
+  .update("mdf:lnbtc:probe:v1")
+  .digest("hex");
 
 if (loaded.lnbtc) {
   const rt = loaded.lnbtc;
@@ -91,17 +102,18 @@ if (loaded.lnbtc) {
     }
   }
 
-  /** One wallet permission check, applied to the gate; null means healthy. */
+  /** One wallet probe, applied to the gate; null means the wallet can mint. */
   async function runNwcCheck(): Promise<LightningFailure | null> {
-    const check = await checkNwcConnection(rt.client);
+    const { check, failure } = await probeNwcAndMint({
+      client: rt.client,
+      mintTimeoutMs: rt.mintTimeoutMs,
+      expirySeconds: rt.invoiceExpirySeconds,
+      descriptionHash: PROBE_DESCRIPTION_HASH,
+    });
     applyCheckResult(check);
-    rt.gate.applyCheck(check);
-    if (check.status === "pass") return null;
-    return {
-      category: check.status === "bad_credential" ? "auth" : "unreachable",
-      upstreamStatus: null,
-      upstreamMessage: check.reason.slice(0, 120),
-    };
+    if (check.status !== "pass") rt.gate.applyCheck(check);
+    else if (failure === null) rt.gate.applyCheck(check);
+    return failure;
   }
 
   try {

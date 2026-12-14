@@ -357,5 +357,29 @@ await test("invalid constructor options are rejected", () => {
   assert(threw, "cap below initial rejected");
 });
 
+console.log("\nLightning breaker — a successful mint is what closes it\n");
+
+await test("recordSuccess closes the breaker and logs recovery exactly once", () => {
+  const s = new FakeScheduler();
+  const { entries, log } = makeLog();
+  const b = new LightningBreaker({
+    initialBackoffMs: 5000,
+    maxBackoffMs: 300000,
+    now: s.now,
+    schedule: s.schedule,
+    cancel: s.cancel,
+    probe: async () => null,
+    log,
+  });
+  b.recordFailure(FAIL);
+  assertEquals(b.isOpen(), true, "open after a failed mint");
+  b.recordSuccess();
+  assertEquals(b.isOpen(), false, "closed by a successful mint");
+  assertEquals(entries.filter((e) => e.event === "lightning_breaker_closed").length, 1, "one recovery line");
+  assertEquals(s.pending(), 0, "no probe left armed");
+  b.recordSuccess(); // idempotent: already closed
+  assertEquals(entries.filter((e) => e.event === "lightning_breaker_closed").length, 1, "still one line");
+});
+
 console.log(`\n${passed + failed} tests: ${passed} passed, ${failed} failed\n`);
 if (failed > 0) process.exit(1);

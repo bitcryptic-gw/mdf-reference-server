@@ -119,10 +119,14 @@ function makeLnbtc(mode: "available" | "rate_limited" | "degraded"): LnbtcRuntim
     },
     replay: { claim: async () => "claimed", health: async () => "ok", close: () => {} },
     invoiceExpirySeconds: 300,
+    metrics: { recordMint: () => {}, recordTimeout: () => {}, recordOmission: () => {}, snapshot: () => ({}) },
     mintTimeoutMs: 2000,
     maxOutstanding: 240,
     breaker: { initialBackoffMs: 5000, maxBackoffMs: 300000 },
     breakerRuntime: {
+      isOpen: () => false,
+      recordFailure: () => {},
+      recordSuccess: () => {},
       retryAfterSeconds: () => 7,
       snapshot: () => ({
         status: "degraded",

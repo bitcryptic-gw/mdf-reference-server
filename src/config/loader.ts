@@ -45,6 +45,7 @@ import { ValkeyTokenStore, MemoryTokenStore } from "../auth/token-store.ts";
 import { NwcClient } from "../payment/lnbtc/nwc.ts";
 import { LnbtcGate } from "../payment/lnbtc/availability.ts";
 import { MintLimiter } from "../payment/rate-limit.ts";
+import { MintMetrics } from "../payment/lnbtc/metrics.ts";
 import { FacilitatorPool as Pool } from "../payment/facilitator.ts";
 import type { LightningBreaker } from "../payment/breaker.ts";
 import type { DecodedInvoice } from "../payment/lnbtc/bolt11.ts";
@@ -63,6 +64,8 @@ export interface LnbtcRuntime {
   limiter: MintLimiter;
   replay: ReplayStore;
   invoiceExpirySeconds: number;
+  /** Five-minute mint counters for `/health`; per process. */
+  metrics: MintMetrics;
   /** Bound on the whole make_invoice exchange (also the 402's worst case). */
   mintTimeoutMs: number;
   /** Ceiling on minted-but-live invoices, shared across instances. */
@@ -437,6 +440,7 @@ export function loadConfig(options: LoadOptions | string = "./mdf.yaml"): Loaded
         },
       }),
       replay: replayStore ?? new MemoryReplayStore(),
+      metrics: new MintMetrics(),
       invoiceExpirySeconds: config.payment.max_timeout_seconds,
       mintTimeoutMs: lightning.nwc.mint_timeout_ms,
       maxOutstanding: lightning.mint.max_outstanding,

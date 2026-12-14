@@ -22,11 +22,19 @@ import { computeRequestHash, type BindingInput } from "./lnbtc/binding.ts";
 import { decodeBolt11 } from "./lnbtc/bolt11.ts";
 import type { MintLimiter } from "./rate-limit.ts";
 import type { LnbtcGate } from "./lnbtc/availability.ts";
+import type { MintMetrics } from "./lnbtc/metrics.ts";
+import { NwcError } from "./lnbtc/nwc.ts";
+import { within } from "./deadline.ts";
+
+/** Same default as `lightning.nwc.mint_timeout_ms`. */
+const DEFAULT_MINT_TIMEOUT_MS = 2000;
 
 export type OmitReason =
   | "lnbtc_disabled"
   | "lnbtc_degraded"
+  | "mint_breaker_open"
   | "mint_rate_limited"
+  | "mint_timeout"
   | "mint_failed"
   | "invalid_rail";
 
@@ -51,11 +59,30 @@ export interface BuildOffersOptions {
   ctx: RequirementContext;
   /** Request binding input for the lnbtc rail (method/url/body/headers). */
   binding: BindingInput;
+  /** Path, for the breaker's log line only. Never a secret. */
+  path?: string;
   /** Undefined when NWC is not configured. */
   lnbtc?: {
     gate: LnbtcGate;
     limiter: MintLimiter;
     clientKey: string;
+    /**
+     * The invoice breaker, when one is running. While it is open no mint is
+     * attempted: a wallet that answers `get_info` but stalls on `make_invoice`
+     * would otherwise cost every unpaid request the full mint timeout.
+     */
+    breaker?: {
+      isOpen: () => boolean;
+      recordFailure: (
+        failure: { category: "rejected" | "auth" | "unreachable" | "unknown"; upstreamStatus: number | null; upstreamMessage: string },
+        context?: { path?: string }
+      ) => void;
+      recordSuccess: () => void;
+    };
+    /** Bound on the whole mint, enforced here as well as in the client. */
+    mintTimeoutMs?: number;
+    /** Counters for /health. Optional so a test can build offers without one. */
+    metrics?: MintMetrics;
     /**
      * Called with the signing key of an invoice the wallet just minted, which is
      * the authoritative receiver pubkey (see `normaliseNodePubkey` — the
@@ -100,7 +127,16 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
       continue;
     }
     if (!lnbtc.gate.canOffer()) {
+      lnbtc.metrics?.recordOmission("degraded");
       omitted.push({ network: rail.network, reason: "lnbtc_degraded" });
+      continue;
+    }
+    if (lnbtc.breaker?.isOpen()) {
+      // The wallet already failed a mint recently. Trying again on every unpaid
+      // request is exactly the cost this breaker exists to stop.
+      lnbtc.metrics?.recordOmission("degraded");
+      omitted.push({ network: rail.network, reason: "mint_breaker_open" });
+      retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 1);
       continue;
     }
 
@@ -109,24 +145,57 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
 
     const budget = lnbtc.limiter.tryTake(lnbtc.clientKey, options.nowMs ?? Date.now());
     if (!budget.ok) {
+      lnbtc.metrics?.recordOmission("rate_limited");
       omitted.push({ network: rail.network, reason: "mint_rate_limited" });
       retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, budget.retryAfterSeconds ?? 1);
       continue;
     }
 
-    let minted: MintInvoice;
+    let minted: MintInvoice | null = null;
+    let failure: "timeout" | "error" = "error";
+    const mintTimeoutMs = lnbtc.mintTimeoutMs ?? DEFAULT_MINT_TIMEOUT_MS;
     try {
-      minted = await lnbtc.mint({
-        amountMsat,
-        descriptionHash: hash.requestHash,
-        expirySeconds: options.ctx.maxTimeoutSeconds,
+      // The client bounds the relay exchange too; this is the outer bound that
+      // also covers a future invoice backend. `null` means the deadline passed,
+      // and any invoice minted after it is discarded — never stored or offered.
+      minted = await within(
+        lnbtc.mint({
+          amountMsat,
+          descriptionHash: hash.requestHash,
+          expirySeconds: options.ctx.maxTimeoutSeconds,
+        }),
+        mintTimeoutMs
+      );
+      if (minted === null) failure = "timeout";
+    } catch (err) {
+      failure = err instanceof NwcError && err.kind === "timeout" ? "timeout" : "error";
+    }
+
+    if (minted === null) {
+      // A failed mint is a real backend failure, not just this request's bad
+      // luck: feed the breaker so the next 402 does not pay for it again.
+      if (failure === "timeout") lnbtc.metrics?.recordTimeout();
+      else lnbtc.metrics?.recordOmission("error");
+      lnbtc.breaker?.recordFailure(
+        {
+          category: failure === "timeout" ? "unreachable" : "unknown",
+          upstreamStatus: null,
+          upstreamMessage:
+            failure === "timeout"
+              ? `mint did not answer within ${mintTimeoutMs} ms`
+              : "mint failed",
+        },
+        ...(options.path ? [{ path: options.path }] : [])
+      );
+      omitted.push({
+        network: rail.network,
+        reason: failure === "timeout" ? "mint_timeout" : "mint_failed",
       });
-    } catch {
-      // A wallet or relay failure is exactly as transient as an outage: omit the
-      // rail, keep the others, and let the breaker record it.
-      omitted.push({ network: rail.network, reason: "mint_failed" });
       continue;
     }
+
+    lnbtc.metrics?.recordMint();
+    lnbtc.breaker?.recordSuccess();
 
     // The minted invoice's recovered signing key is the one fact about the
     // receiver that cannot be stale or mis-lifted, so it wins for this offer and

@@ -248,6 +248,105 @@ await test("a different representation or URL is a different binding", async () 
   assert(markdown.binding!.requestHash !== html.binding!.requestHash, "binding follows the representation");
 });
 
+await test("a stalled mint is bounded by mint_timeout_ms and opens the breaker", async () => {
+  let failures = 0;
+  let category = "";
+  const started = Date.now();
+  const offer = await buildOffers({
+    entry: DUAL,
+    ctx: CTX,
+    binding: BINDING,
+    lnbtc: lnbtcConfig({
+      mintTimeoutMs: 150,
+      // Never settles: the deadline is the only thing that can end this.
+      mint: () => new Promise(() => {}),
+      breaker: {
+        isOpen: () => false,
+        recordSuccess: () => {},
+        recordFailure: (failure) => {
+          failures++;
+          category = failure.category;
+        },
+      },
+    }),
+  });
+  const elapsed = Date.now() - started;
+  assert(elapsed < 1000, `bounded by the mint timeout, not the wallet (${elapsed}ms)`);
+  eq(offer.accepts.length, 1, "eip155 unaffected");
+  eq(offer.omitted[0].reason, "mint_timeout", "named as a timeout, not a generic failure");
+  eq(failures, 1, "the breaker was told once");
+  eq(category, "unreachable", "a stall is an unreachable wallet");
+  assert(!JSON.stringify(offer.accepts).includes("lnbc"), "nothing stale was offered");
+});
+
+await test("while the breaker is open no mint is attempted", async () => {
+  let mints = 0;
+  const offer = await buildOffers({
+    entry: DUAL,
+    ctx: CTX,
+    binding: BINDING,
+    lnbtc: lnbtcConfig({
+      mint: async () => {
+        mints++;
+        return { invoice: "lnbc200n1p3minted", paymentHash: "aa".repeat(32) };
+      },
+      breaker: {
+        isOpen: () => true,
+        recordSuccess: () => {},
+        recordFailure: () => {},
+      },
+    }),
+  });
+  eq(mints, 0, "the wallet was not called at all");
+  eq(offer.accepts.length, 1, "eip155 unaffected");
+  eq(offer.omitted[0].reason, "mint_breaker_open", "reason");
+  assert((offer.retryAfterSeconds ?? 0) >= 1, "a retry hint is carried");
+});
+
+await test("a successful mint closes the breaker and is counted", async () => {
+  const events: string[] = [];
+  const offer = await buildOffers({
+    entry: DUAL,
+    ctx: CTX,
+    binding: BINDING,
+    lnbtc: lnbtcConfig({
+      breaker: {
+        isOpen: () => false,
+        recordSuccess: () => events.push("success"),
+        recordFailure: () => events.push("failure"),
+      },
+      metrics: {
+        recordMint: () => events.push("mint"),
+        recordTimeout: () => events.push("timeout"),
+        recordOmission: () => events.push("omitted"),
+        snapshot: () => ({}) as never,
+      },
+    }),
+  });
+  eq(offer.accepts.length, 2, "both rails offered");
+  eq(events.join(","), "mint,success", "counted once, then healthy");
+});
+
+await test("omissions are counted by reason", async () => {
+  const counted: string[] = [];
+  const metrics = {
+    recordMint: () => {},
+    recordTimeout: () => {},
+    recordOmission: (reason: string) => counted.push(reason),
+    snapshot: () => ({}) as never,
+  };
+  await buildOffers({ entry: DUAL, ctx: CTX, binding: BINDING, lnbtc: lnbtcConfig({ metrics }) });
+  eq(counted.join(","), "", "an offered rail records no omission");
+
+  await buildOffers({
+    entry: DUAL,
+    ctx: CTX,
+    binding: BINDING,
+    lnbtc: lnbtcConfig({ metrics, gate: gate("degraded") }),
+  });
+  eq(counted.join(","), "degraded", "a degraded gate is counted");
+});
+
 console.log("--------------------------------------------------");
 console.log(`${passed} tests: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
