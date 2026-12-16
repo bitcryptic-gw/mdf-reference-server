@@ -168,6 +168,18 @@ export class LightningBreaker {
     this.scheduleNextProbe(wasOpen);
   }
 
+  /**
+   * Close the breaker because the thing it gates actually worked.
+   *
+   * Called on a successful `make_invoice` (and by a probe that minted), never on
+   * a `get_info` alone: `get_info` is a trivial reply that a wallet can answer
+   * while its invoice path is stalled, and closing on it would flap the rail on
+   * and off every probe.
+   */
+  recordSuccess(): void {
+    this.recordSuccessInternal();
+  }
+
   /** Stop the breaker and clear any armed timer (graceful shutdown). */
   stop(): void {
     this.stopped = true;
@@ -234,7 +246,7 @@ export class LightningBreaker {
         since: this.sinceMs,
       });
       if (failure === null) {
-        this.recordSuccess();
+        this.recordSuccessInternal();
       } else {
         this.category = failure.category;
         this.upstreamStatus = failure.upstreamStatus;
@@ -253,7 +265,7 @@ export class LightningBreaker {
     }
   }
 
-  private recordSuccess(): void {
+  private recordSuccessInternal(): void {
     if (!this.open) return;
     const outageMs = this.now() - this.sinceMs;
     this.open = false;

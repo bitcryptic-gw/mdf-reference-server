@@ -10,8 +10,17 @@
  *    our request — a relay is not trusted to hand us a well-formed answer;
  *  - **bounded waits**: connect and response both have deadlines, so a silent
  *    relay cannot hang a 402;
- *  - **relay failover at connect only**: if the first relay refuses, the next is
- *    tried; once a request is published, the same socket is used for its answer.
+ *  - **one long-lived socket per relay** (`RelayPool`), carrying many requests:
+ *    each request is its own REQ subscription, matched to its own response by
+ *    the request id it names.
+ *
+ * **Provenance.** The pool is ported from `bitcryptic-gw/x402tip` at commit
+ * `db26969` (its `src/kit/lnbtc/relay.ts`), where it was built and measured
+ * against the same Alby Hub: the per-mint WebSocket dial it removes cost
+ * ~1.16 s against Alby's public relays and ~57 ms against a relay next to the
+ * hub. The only changes here are the header comment and the fact that this copy
+ * has no payer; the wire behaviour is identical on purpose, so a fix in one
+ * place is a fix in both.
  */
 
 import { createHash, randomBytes } from "node:crypto";
@@ -135,44 +144,94 @@ export function verifyEvent(
 export interface RelayOptions {
   connectTimeoutMs: number;
   responseTimeoutMs: number;
+  /**
+   * Hard cap on one request end to end, connect included. Defaults to
+   * `connectTimeoutMs + responseTimeoutMs`; a caller that needs a tighter bound
+   * (the 402 does, at `lightning.nwc.mint_timeout_ms`) can set it.
+   */
+  requestDeadlineMs?: number;
+  /**
+   * Requests in flight across the whole pool, per process. Beyond it a request
+   * is refused immediately rather than queued: the app's mint cap already bounds
+   * arrival rate, and a queue would turn a slow relay into unbounded latency.
+   */
+  maxInFlight?: number;
+  /** First reconnect delay after a failed connect attempt, then doubling. */
+  reconnectBaseMs?: number;
+  /** Ceiling for that doubling. */
+  reconnectMaxMs?: number;
 }
 
-interface Pending {
+const DEFAULT_MAX_IN_FLIGHT = 16;
+const DEFAULT_RECONNECT_BASE_MS = 250;
+const DEFAULT_RECONNECT_MAX_MS = 8_000;
+
+interface PendingRequest {
+  subscriptionId: string;
+  accept: (event: NostrEvent) => boolean;
   resolve: (event: NostrEvent) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
-  /** Validates a candidate before it is accepted as the answer. */
-  accept: (event: NostrEvent) => boolean;
+}
+
+/** Host only — never the path or query of a relay URL, and never the URI. */
+function relayHostLabel(url: string): string {
+  try {
+    return new URL(url).host || "relay";
+  } catch {
+    return "relay";
+  }
 }
 
 /**
- * One relay connection, with NWC's request/response on top of it.
+ * One relay socket, carrying **many** NWC requests in turn.
  *
- * Bun's global `WebSocket` is used directly: no dependency, and the shape of the
- * protocol (publish, subscribe, await one matching event) is small enough that a
- * library would obscure it.
+ * NWC is one request/response exchange per call, and the exchange is identified
+ * by the request event's id: the response is a kind-23195 event tagged `["e",
+ * <request id>]`. So the socket keeps a map of pending requests keyed by that id,
+ * answers each on its own REQ subscription, and closes that subscription when the
+ * answer arrives or the request expires. Requests do not have to be sequential —
+ * concurrent mints are matched to their own responses — and the socket lives
+ * across calls, which is the point: a fresh WebSocket per mint paid a relay
+ * handshake on every 402 (measured at 57 ms against the local relay, 1164 ms
+ * against Alby's before it).
  */
 export class RelayConnection {
-  private socket: WebSocket;
+  private readonly socket: WebSocket;
+  private readonly url: string;
+  private readonly hostLabel: string;
   private readonly walletPubkey: string;
   private readonly options: RelayOptions;
-  private pending: Pending | null = null;
+  private pending = new Map<string, PendingRequest>();
   private closed = false;
 
-  private constructor(socket: WebSocket, walletPubkey: string, options: RelayOptions) {
+  private constructor(socket: WebSocket, url: string, walletPubkey: string, options: RelayOptions) {
     this.socket = socket;
+    this.url = url;
+    this.hostLabel = relayHostLabel(url);
     this.walletPubkey = walletPubkey;
     this.options = options;
   }
 
+  /** True while this socket can still be used (open and not closed by us). */
+  get open(): boolean {
+    return !this.closed;
+  }
+
+  /** The relay's host, for error messages that carry no URI. */
+  get host(): string {
+    return this.hostLabel;
+  }
+
   static connect(url: string, walletPubkey: string, options: RelayOptions): Promise<RelayConnection> {
+    const label = relayHostLabel(url);
     return new Promise((resolve, reject) => {
       let settled = false;
       let socket: WebSocket;
       try {
         socket = new WebSocket(url);
       } catch (err) {
-        reject(new RelayError("unreachable", `relay ${url}: ${(err as Error).message}`));
+        reject(new RelayError("unreachable", `relay ${label}: ${(err as Error).message}`));
         return;
       }
 
@@ -184,10 +243,10 @@ export class RelayConnection {
         } catch {
           /* ignore */
         }
-        reject(new RelayError("timeout", `relay ${url}: connect timed out`));
+        reject(new RelayError("timeout", `relay ${label}: connect timed out`));
       }, options.connectTimeoutMs);
 
-      const connection = new RelayConnection(socket, walletPubkey, options);
+      const connection = new RelayConnection(socket, url, walletPubkey, options);
 
       socket.addEventListener("open", () => {
         if (settled) return;
@@ -199,14 +258,14 @@ export class RelayConnection {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        reject(new RelayError("unreachable", `relay ${url}: connection failed`));
+        reject(new RelayError("unreachable", `relay ${label}: connection failed`));
       });
       socket.addEventListener("message", (event: MessageEvent) =>
         connection.onMessage(typeof event.data === "string" ? event.data : "")
       );
       socket.addEventListener("close", () => {
         connection.closed = true;
-        connection.failPending(new RelayError("unreachable", "relay closed the connection"));
+        connection.failAll(new RelayError("unreachable", `relay ${label}: connection closed`));
       });
     });
   }
@@ -223,77 +282,112 @@ export class RelayConnection {
     const [type, ...rest] = msg as [string, ...unknown[]];
 
     if (type === "EVENT") {
-      const raw = rest[1];
-      const pending = this.pending;
-      if (!pending) return;
-      const checked = verifyEvent(raw, this.walletPubkey);
-      if (!checked.ok) return; // ignore forged or malformed events
-      if (!pending.accept(checked.event)) return;
-      this.finishPending();
-      pending.resolve(checked.event);
+      this.onEvent(rest);
       return;
     }
 
     if (type === "OK") {
-      // ["OK", id, accepted, message] — a rejected publish is a hard failure.
+      // ["OK", id, accepted, message] — a rejected publish is a hard failure for
+      // that one request, not for the others sharing the socket.
+      const eventId = typeof rest[0] === "string" ? rest[0] : "";
       const accepted = rest[1];
       const message = typeof rest[2] === "string" ? rest[2] : "";
       if (accepted === false) {
-        const pending = this.pending;
-        if (!pending) return;
-        this.finishPending();
-        pending.reject(
+        this.settle(
+          eventId,
           new RelayError(
             /restricted|unauthori[sz]ed|permission/i.test(message) ? "rejected" : "malformed",
-            `relay rejected the request: ${message || "no reason"}`
+            `relay ${this.hostLabel} rejected the request: ${message || "no reason"}`
           )
         );
       }
       return;
     }
 
-    if (type === "CLOSED" || type === "NOTICE") {
-      const pending = this.pending;
-      if (!pending) return;
-      const message = typeof rest[0] === "string" ? rest[0] : "";
-      this.finishPending();
-      pending.reject(new RelayError("rejected", `relay: ${message || type}`));
+    if (type === "CLOSED") {
+      // ["CLOSED", subscriptionId, message] — the relay ended one subscription.
+      const subscriptionId = typeof rest[0] === "string" ? rest[0] : "";
+      const message = typeof rest[1] === "string" ? rest[1] : "";
+      const eventId = this.eventIdForSubscription(subscriptionId);
+      if (eventId) {
+        this.settle(
+          eventId,
+          new RelayError("rejected", `relay ${this.hostLabel}: ${message || "subscription closed"}`)
+        );
+      }
+      return;
     }
+    // NOTICE is relay chatter with no request attached to it: with many requests
+    // in flight there is nothing to attribute it to, so it is ignored.
   }
 
-  private finishPending(): void {
-    if (!this.pending) return;
-    clearTimeout(this.pending.timer);
-    this.pending = null;
-  }
+  private onEvent(rest: unknown[]): void {
+    const subscriptionId = typeof rest[0] === "string" ? rest[0] : "";
+    const checked = verifyEvent(rest[1], this.walletPubkey);
+    if (!checked.ok) return; // forged, malformed, or not from the wallet
 
-  private failPending(err: Error): void {
-    const pending = this.pending;
+    // Route by the request id the response names, not by the subscription id a
+    // relay put on the frame: an unknown or already-finished request id has no
+    // pending entry and is dropped.
+    const tag = (checked.event.tags ?? []).find((t) => t[0] === "e");
+    const eventId = tag && typeof tag[1] === "string" ? tag[1] : "";
+    if (!eventId) return;
+    const pending = this.pending.get(eventId);
     if (!pending) return;
-    this.finishPending();
-    pending.reject(err);
+    // Defence in depth: the frame must also name the subscription we opened.
+    if (subscriptionId !== pending.subscriptionId) return;
+    if (!pending.accept(checked.event)) return;
+    this.settle(eventId, undefined, checked.event);
+  }
+
+  private eventIdForSubscription(subscriptionId: string): string | null {
+    if (!subscriptionId) return null;
+    for (const [eventId, pending] of this.pending) {
+      if (pending.subscriptionId === subscriptionId) return eventId;
+    }
+    return null;
   }
 
   /**
    * Publish `event` and wait for a response event that `accept` claims.
    *
-   * Subscribes *before* publishing so a fast wallet response cannot be missed.
+   * Subscribes *before* publishing so a fast wallet response cannot be missed,
+   * and closes that subscription when the request finishes — the socket itself
+   * stays open for the next one.
    */
-  request(event: NostrEvent, accept: (event: NostrEvent) => boolean): Promise<NostrEvent> {
+  request(
+    event: NostrEvent,
+    accept: (event: NostrEvent) => boolean,
+    signal?: AbortSignal
+  ): Promise<NostrEvent> {
     if (this.closed) {
-      return Promise.reject(new RelayError("unreachable", "relay connection is closed"));
+      return Promise.reject(new RelayError("unreachable", `relay ${this.hostLabel}: connection is closed`));
     }
+    if (this.pending.has(event.id)) {
+      return Promise.reject(new RelayError("malformed", "that request is already in flight"));
+    }
+
     const subscriptionId = "mdf-" + randomBytes(6).toString("hex");
 
     return new Promise<NostrEvent>((resolve, reject) => {
       const timer = setTimeout(() => {
-        const pending = this.pending;
-        this.finishPending();
-        this.send(["CLOSE", subscriptionId]);
-        reject(new RelayError("timeout", "wallet did not answer in time"));
+        this.settle(
+          event.id,
+          new RelayError("timeout", `relay ${this.hostLabel}: wallet did not answer in time`)
+        );
       }, this.options.responseTimeoutMs);
 
-      this.pending = { resolve, reject, timer, accept };
+      this.pending.set(event.id, { subscriptionId, accept, resolve, reject, timer });
+
+      if (signal) {
+        const abort = () =>
+          this.settle(event.id, new RelayError("unreachable", "request aborted by another relay"));
+        if (signal.aborted) {
+          abort();
+          return;
+        }
+        signal.addEventListener("abort", abort, { once: true });
+      }
 
       this.send([
         "REQ",
@@ -309,17 +403,33 @@ export class RelayConnection {
     });
   }
 
+  /** Finish one request: clear its timer, close its subscription, settle it. */
+  private settle(eventId: string, err?: Error, response?: NostrEvent): void {
+    const pending = this.pending.get(eventId);
+    if (!pending) return;
+    this.pending.delete(eventId);
+    clearTimeout(pending.timer);
+    this.send(["CLOSE", pending.subscriptionId]);
+    if (err) pending.reject(err);
+    else if (response) pending.resolve(response);
+  }
+
+  private failAll(err: Error): void {
+    for (const eventId of [...this.pending.keys()]) this.settle(eventId, err);
+  }
+
   private send(message: unknown[]): void {
     try {
       this.socket.send(JSON.stringify(message));
     } catch (err) {
-      this.failPending(new RelayError("unreachable", `relay send failed: ${(err as Error).message}`));
+      // The socket is gone; everything waiting on it has to hear that.
+      this.failAll(new RelayError("unreachable", `relay ${this.hostLabel}: send failed: ${(err as Error).message}`));
     }
   }
 
   close(): void {
     this.closed = true;
-    this.failPending(new RelayError("unreachable", "connection closed"));
+    this.failAll(new RelayError("unreachable", `relay ${this.hostLabel}: connection closed`));
     try {
       this.socket.close();
     } catch {
@@ -328,85 +438,193 @@ export class RelayConnection {
   }
 }
 
-/**
- * Connect to every relay that answers, in parallel.
- *
- * NWC URIs from Alby Hub usually name two relays. Alby Hub subscribes on all of
- * them, so publishing to one is *usually* enough — but "usually" is a
- * needless single point of failure: a relay that accepts the socket and then
- * drops our EVENT, or a partitioned relay, would strand the request. Publishing
- * the same signed event on every reachable relay and taking the first valid
- * response costs one extra message and removes that failure mode.
- */
-export async function connectAllRelays(
-  urls: readonly string[],
-  walletPubkey: string,
-  options: RelayOptions
-): Promise<{ connections: RelayConnection[]; errors: Error[] }> {
-  const settled = await Promise.allSettled(
-    urls.map((url) => RelayConnection.connect(url, walletPubkey, options))
-  );
-  const connections: RelayConnection[] = [];
-  const errors: Error[] = [];
-  for (const result of settled) {
-    if (result.status === "fulfilled") connections.push(result.value);
-    else errors.push(result.reason as Error);
-  }
-  return { connections, errors };
+// ---------------------------------------------------------------------------
+// Pool
+// ---------------------------------------------------------------------------
+
+interface RelaySlot {
+  url: string;
+  hostLabel: string;
+  connection: RelayConnection | null;
+  /** A connect attempt in progress, shared by every request that wants it. */
+  connecting: Promise<RelayConnection> | null;
+  /** Consecutive failed *connect* attempts. */
+  failures: number;
+  /** No connect attempt before this instant (ms epoch). */
+  retryAt: number;
 }
 
 /**
- * Publish `event` on every connection and resolve with the first response that
- * passes `accept`. Rejections from the losers are swallowed; if every relay
- * fails, the first error is surfaced so the caller can categorise it.
- */
-export async function firstResponse(
-  connections: readonly RelayConnection[],
-  event: NostrEvent,
-  accept: (event: NostrEvent) => boolean
-): Promise<NostrEvent> {
-  if (connections.length === 0) {
-    throw new RelayError("unreachable", "no relay connection is open");
-  }
-  const attempts = connections.map((connection) => connection.request(event, accept));
-  try {
-    return await Promise.any(attempts);
-  } catch (err) {
-    const errors = (err as AggregateError).errors as Error[];
-    const first = errors.find((e) => e instanceof RelayError) ?? errors[0];
-    throw first instanceof RelayError ? first : new RelayError("unreachable", String(first));
-  } finally {
-    // Losers still hold timers and subscriptions; make their rejections handled
-    // and close the sockets.
-    for (const attempt of attempts) attempt.catch(() => {});
-    for (const connection of connections) connection.close();
-  }
-}
-
-/**
- * Connect to the first relay that answers.
+ * One long-lived connection per relay, for the life of the process.
  *
- * Retained for callers that want a single pinned connection (diagnostics,
- * `/supported`-style probes); the NWC client uses `connectAllRelays` +
- * `firstResponse` so a request is published on every relay. There is no
- * long-lived socket to reconnect: each call dials fresh, and repeated calls ride
- * the invoice breaker's timed backoff.
+ * This is the pipelined-Valkey discipline applied to NWC: a connection is opened
+ * once, many requests ride it, and the failure modes are explicit —
+ *
+ *   - **reconnect with backoff.** A failed *connect* is retried after 250 ms,
+ *     doubling to 8 s. A socket that drops mid-life reconnects on the next
+ *     request without a delay: an established socket closing is usually a relay
+ *     restart, and the caller is already bounded by `lnbtc_mint_timeout_ms`.
+ *   - **bounded.** In-flight requests per pool are capped, each request has its
+ *     own response deadline, and a request that arrives while a relay is backing
+ *     off fails immediately instead of waiting for it.
+ *   - **no waiting for the slowest relay.** Every relay is dialled in parallel,
+ *     but the first connection open publishes and the first valid response wins;
+ *     the losers' requests are aborted and their subscriptions closed. The live
+ *     URI names one relay; this keeps several correct.
+ *   - **fail fast on death.** A socket that closes fails every request on it, so
+ *     nothing waits on a connection that is already gone.
+ *
+ * Nothing here is trusted: responses are still verified against the wallet
+ * pubkey, encrypted per request, and matched to the request id — see
+ * `RelayConnection.onEvent` and `NwcClient.call`.
  */
-export async function connectAnyRelay(
-  urls: readonly string[],
-  walletPubkey: string,
-  options: RelayOptions
-): Promise<RelayConnection> {
-  let last: Error | null = null;
-  for (const url of urls) {
+export class RelayPool {
+  private readonly slots: RelaySlot[];
+  private readonly walletPubkey: string;
+  private readonly options: RelayOptions;
+  private readonly maxInFlight: number;
+  private inflight = 0;
+  private closed = false;
+
+  constructor(urls: readonly string[], walletPubkey: string, options: RelayOptions) {
+    this.walletPubkey = walletPubkey;
+    this.options = options;
+    this.maxInFlight = options.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT;
+    this.slots = urls.map((url) => ({
+      url,
+      hostLabel: relayHostLabel(url),
+      connection: null,
+      connecting: null,
+      failures: 0,
+      retryAt: 0,
+    }));
+  }
+
+  /** Relay hosts this pool talks to — for logs and probes, never the URI. */
+  get hosts(): string[] {
+    return this.slots.map((slot) => slot.hostLabel);
+  }
+
+  /**
+   * Publish on every relay as it connects and resolve with the first response
+   * that `accept` claims. Aborting the losers happens on settle, never earlier.
+   *
+   * `deadlineMs` overrides the pool's own request deadline for this call only —
+   * the 402 passes `mint_timeout_ms` so a stalled wallet is abandoned there, and
+   * its in-flight slot released, instead of lingering for the response timeout.
+   */
+  async request(
+    event: NostrEvent,
+    accept: (event: NostrEvent) => boolean,
+    deadlineMs?: number
+  ): Promise<NostrEvent> {
+    if (this.closed) throw new RelayError("unreachable", "relay pool is closed");
+    if (this.slots.length === 0) throw new RelayError("unreachable", "no relay configured");
+    if (this.inflight >= this.maxInFlight) {
+      throw new RelayError(
+        "unreachable",
+        `too many NWC requests in flight (${this.inflight}/${this.maxInFlight})`
+      );
+    }
+
+    this.inflight++;
+    const abort = new AbortController();
+    const deadline =
+      deadlineMs ?? this.options.requestDeadlineMs ?? this.options.connectTimeoutMs + this.options.responseTimeoutMs;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
     try {
-      return await RelayConnection.connect(url, walletPubkey, options);
-    } catch (err) {
-      last = err as Error;
+      const attempts = this.slots.map((slot) => this.attempt(slot, event, accept, abort.signal));
+      // Losers reject after the winner settles; those rejections are expected.
+      for (const attempt of attempts) attempt.catch(() => {});
+      // The first valid response wins; the deadline bounds the whole thing even
+      // if every relay is still connecting.
+      const expired = new Promise<never>((_, reject) => {
+        deadlineTimer = setTimeout(
+          () =>
+            reject(
+              new RelayError("timeout", `relay request exceeded its ${deadline}ms deadline`)
+            ),
+          deadline
+        );
+      });
+      try {
+        return await Promise.race([Promise.any(attempts), expired]);
+      } catch (err) {
+        if (err instanceof AggregateError) throw preferredError(err.errors ?? []);
+        throw err;
+      }
+    } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      abort.abort();
+      this.inflight--;
     }
   }
-  throw new RelayError(
-    "unreachable",
-    `no relay answered (${urls.length} tried)${last ? `: ${last.message}` : ""}`
+
+  private async attempt(
+    slot: RelaySlot,
+    event: NostrEvent,
+    accept: (event: NostrEvent) => boolean,
+    signal: AbortSignal
+  ): Promise<NostrEvent> {
+    const connection = await this.ensure(slot);
+    if (signal.aborted) throw new RelayError("unreachable", "request aborted by another relay");
+    return connection.request(event, accept, signal);
+  }
+
+  /** The open connection for a slot, connecting (or refusing to) as needed. */
+  private async ensure(slot: RelaySlot): Promise<RelayConnection> {
+    if (slot.connection?.open) return slot.connection;
+    if (slot.connecting) return slot.connecting;
+
+    const wait = slot.retryAt - Date.now();
+    if (wait > 0) {
+      throw new RelayError(
+        "unreachable",
+        `relay ${slot.hostLabel}: backing off after ${slot.failures} failed connect attempt(s)`
+      );
+    }
+
+    const connecting = (async (): Promise<RelayConnection> => {
+      try {
+        const connection = await RelayConnection.connect(slot.url, this.walletPubkey, this.options);
+        slot.connection = connection;
+        slot.failures = 0;
+        slot.retryAt = 0;
+        return connection;
+      } catch (err) {
+        slot.connection = null;
+        slot.failures += 1;
+        const base = this.options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
+        const cap = this.options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
+        const delay = Math.min(base * 2 ** (slot.failures - 1), cap);
+        slot.retryAt = Date.now() + delay;
+        throw err instanceof RelayError
+          ? err
+          : new RelayError("unreachable", `relay ${slot.hostLabel}: ${(err as Error).message}`);
+      } finally {
+        slot.connecting = null;
+      }
+    })();
+
+    slot.connecting = connecting;
+    return connecting;
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const slot of this.slots) {
+      slot.connection?.close();
+      slot.connection = null;
+    }
+  }
+}
+
+/** The most useful of several failures, for the caller's categorisation. */
+function preferredError(errors: unknown[]): Error {
+  const relayErrors = errors.filter((err): err is RelayError => err instanceof RelayError);
+  return (
+    relayErrors.find((err) => err.kind === "timeout") ??
+    relayErrors[0] ??
+    (errors[0] instanceof Error ? errors[0] : new RelayError("unreachable", String(errors[0])))
   );
 }

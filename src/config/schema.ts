@@ -144,12 +144,28 @@ const LightningSchema = z
         global_burst: z.number().int().min(1).max(100000).default(60),
         per_client_per_minute: z.number().int().min(1).max(100000).default(24),
         per_client_burst: z.number().int().min(1).max(100000).default(8),
+        /**
+         * Ceiling on invoices minted but not yet expired or settled, shared
+         * across instances. 240 is ~80 s of the global budget at full rate
+         * (180/min) and twice what one client can reach inside the 300 s
+         * expiry (24/min x 5 min = 120), so normal traffic never touches it
+         * while a crawl is stopped well before the hub's own pending store is.
+         */
+        max_outstanding: z.number().int().min(1).max(100000).default(240),
       })
       .default({}),
     nwc: z
       .object({
         connect_timeout_ms: z.number().int().min(500).max(60000).default(5000),
         response_timeout_ms: z.number().int().min(500).max(120000).default(10000),
+        /**
+         * Bound on the whole `make_invoice` exchange, connect included. This is
+         * the number that caps what one unpaid 402 can cost: past it the rail is
+         * omitted and a late invoice is discarded. Lower bound is a sane minimum
+         * for a relay round trip; the upper bound keeps a misconfiguration from
+         * quietly restoring the old ten-second wait.
+         */
+        mint_timeout_ms: z.number().int().min(250).max(60000).default(2000),
       })
       .default({}),
     breaker_initial_backoff_seconds: z.number().int().min(1).max(3600).default(5),

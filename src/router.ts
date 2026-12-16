@@ -40,7 +40,7 @@ import {
 } from "./payment/payment.ts";
 import { render402, renderUnavailable } from "./payment/402.ts";
 import { HEADER } from "./payment/headers.ts";
-import { logAttempt, type AttemptOutcome } from "./payment/attempt-log.ts";
+import { logAttempt, type AttemptOutcome, type LnbtcOutcome } from "./payment/attempt-log.ts";
 import { resolveClientKey } from "./payment/client-key.ts";
 import { issueToken, validateToken, type PendingToken } from "./auth/token-store.ts";
 import { decodeHeaderObject, MAX_PAYMENT_HEADER_CHARS } from "./payment/headers.ts";
@@ -161,7 +161,14 @@ function isHealthy(loaded: LoadedConfig): boolean {
  * resolved from `get_info` when it is not configured.
  */
 function lnbtcAvailable(loaded: LoadedConfig): boolean {
-  return !!loaded.lnbtc && loaded.lnbtc.gate.canOffer() && !!loaded.lnbtc.payeePubkey;
+  return (
+    !!loaded.lnbtc &&
+    loaded.lnbtc.gate.canOffer() &&
+    !!loaded.lnbtc.payeePubkey &&
+    // An open breaker means the rail is omitted from every 402, so /health must
+    // not call it "ok": that mismatch is how a broken mint path stays invisible.
+    loaded.lnbtc.breakerRuntime?.isOpen() !== true
+  );
 }
 
 /** One compact entry per configured rail, deduplicated by network. */
@@ -208,6 +215,25 @@ function storeBlock(health: StoreHealth): { status: string; category?: string } 
   return health === "ok" ? { status: "ok" } : { status: "unavailable", category: health };
 }
 
+/**
+ * Mint counters, for operators and for the question "is the rail actually being
+ * offered?". No secrets, no invoice strings, no client addresses: counts only.
+ * `outstanding` is null when the shared store cannot answer, which is itself the
+ * signal that the rail is failing closed.
+ */
+function lnbtcCounters(loaded: LoadedConfig, outstanding: number | null): Record<string, unknown> {
+  const rt = loaded.lnbtc!;
+  const metrics = rt.metrics.snapshot(rt.maxOutstanding);
+  return {
+    mints_5m: metrics.mints_5m,
+    mint_timeouts_5m: metrics.mint_timeouts_5m,
+    omitted_5m: metrics.omitted_5m,
+    max_outstanding: metrics.max_outstanding,
+    outstanding,
+    breaker: rt.breakerRuntime?.isOpen() ? "degraded" : "ok",
+  };
+}
+
 async function healthResponse(loaded: LoadedConfig): Promise<Response> {
   const ok = isHealthy(loaded);
   const lightning = lightningBlock(loaded);
@@ -216,9 +242,10 @@ async function healthResponse(loaded: LoadedConfig): Promise<Response> {
   // command on the authenticated connection). A health check that skips AUTH
   // reports "ok" while every write fails — that is the shape of the outage that
   // hid the token store's missing AUTH.
-  const [replay, token] = await Promise.all([
+  const [replay, token, outstanding] = await Promise.all([
     loaded.replayStore ? loaded.replayStore.health() : Promise.resolve(null),
     loaded.tokenStore.health(),
+    loaded.lnbtc ? loaded.lnbtc.budget.outstanding() : Promise.resolve(null),
   ]);
 
   const rails = railStates(loaded).map((state) =>
@@ -235,6 +262,7 @@ async function healthResponse(loaded: LoadedConfig): Promise<Response> {
     token_store: storeBlock(token),
     ...(replay !== null ? { replay_store: storeBlock(replay) } : {}),
     ...(lightning ? { lightning } : {}),
+    ...(loaded.lnbtc ? { lnbtc: lnbtcCounters(loaded, outstanding) } : {}),
   });
   return new Response(body, {
     status: ok ? 200 : 503,
@@ -307,7 +335,7 @@ async function offerResponse(
   loaded: LoadedConfig,
   context: RequestContext,
   options: { error?: VerifyResult["reason"]; mimeType?: string }
-): Promise<Response> {
+): Promise<{ response: Response; lnbtc: LnbtcOutcome }> {
   const startedAtMs = Date.now();
   const { offer, doc } = await buildOfferFor(loaded, context, {
     ...(options.error ? { error: options.error } : {}),
@@ -321,17 +349,20 @@ async function offerResponse(
     // back rather than retrying into the same window.
     const retryAfterSeconds =
       offer.retryAfterSeconds ?? loaded.lnbtc?.breakerRuntime?.retryAfterSeconds() ?? undefined;
-    return toResponse(
-      renderUnavailable({
-        resourceUrl: context.resourceUrl,
-        error: "payment_unavailable",
-        ...(retryAfterSeconds !== undefined && retryAfterSeconds !== null
-          ? { retryAfterSeconds }
-          : {}),
-      })
-    );
+    return {
+      response: toResponse(
+        renderUnavailable({
+          resourceUrl: context.resourceUrl,
+          error: "payment_unavailable",
+          ...(retryAfterSeconds !== undefined && retryAfterSeconds !== null
+            ? { retryAfterSeconds }
+            : {}),
+        })
+      ),
+      lnbtc: offer.lnbtc?.outcome ?? "not_offered_route",
+    };
   }
-  return toResponse(render402(doc));
+  return { response: toResponse(render402(doc)), lnbtc: offer.lnbtc?.outcome ?? "not_offered_route" };
 }
 
 function mimeTypeFor(acceptHeader: string | null | undefined): string {
@@ -670,10 +701,10 @@ async function handleTokenEndpoint(
   }
 
   if (result.status !== "approved") {
-    const response = await offerResponse(loaded, context, {
+    const { response, lnbtc } = await offerResponse(loaded, context, {
       error: result.reason ?? "payment_required",
     });
-    return { response, attempt: { ...attempt, status: response.status } };
+    return { response, attempt: { ...attempt, lnbtc, status: response.status } };
   }
 
   // ── 3. Issue, and record what a retry would need ──────────────────────────
@@ -877,7 +908,7 @@ export async function handleRequest(
   if (entry.tokenAccess) {
     const validated = await validateToken(loaded.tokenStore, authHeader, urlPath);
     if (!validated.ok) {
-      const response = await offerResponse(loaded, context, {
+      const { response, lnbtc } = await offerResponse(loaded, context, {
         error: "payment_required",
         mimeType: mimeTypeFor(acceptHeader),
       });
@@ -888,6 +919,7 @@ export async function handleRequest(
         headers: { paymentSignature, xPayment: sawLegacy },
         outcome: validated.reason === "unknown" ? "verify_fail" : "no_payment",
         reason: "payment_required",
+        lnbtc,
         status: response.status,
         startedAtMs: start,
         client: clientKey,
@@ -930,7 +962,7 @@ export async function handleRequest(
   }
 
   if (result.status !== "approved") {
-    const response = await offerResponse(loaded, context, {
+    const { response, lnbtc } = await offerResponse(loaded, context, {
       error: result.reason ?? "payment_required",
       mimeType: mimeTypeFor(acceptHeader),
     });
@@ -940,6 +972,7 @@ export async function handleRequest(
       outcome: outcomeFor(result),
       ...(result.reason ? { reason: result.reason } : {}),
       ...(result.rail ? { rail: result.rail } : {}),
+      lnbtc,
       status: response.status,
       startedAtMs: start,
       client: clientKey,
@@ -957,6 +990,9 @@ export async function handleRequest(
     headers: { paymentSignature, xPayment: sawLegacy },
     outcome: "settled",
     ...(result.rail ? { rail: result.rail } : {}),
+    // A settled payment proves the rail was offered, whatever this request's own
+    // offer would have said.
+    lnbtc: entry.entry.rails.some((r) => r.network.startsWith("lnbtc:")) ? "offered" : "not_offered_route",
     status: content.status,
     startedAtMs: start,
     client: clientKey,

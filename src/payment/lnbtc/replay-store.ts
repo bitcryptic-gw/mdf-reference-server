@@ -28,7 +28,7 @@
  * rather than serving content on an unverified claim.
  */
 
-import { connect, type Socket } from "node:net";
+import { ValkeyClient, isAuthError, parseResp, type ValkeyOptions } from "./valkey.ts";
 
 /** Clock-skew allowance the scheme defaults to, in seconds. */
 export const REPLAY_SKEW_SECONDS = 60;
@@ -108,10 +108,6 @@ export class MemoryReplayStore implements ReplayStore {
   }
 }
 
-/** Does a RESP error mean "you are not authenticated" rather than "no server"? */
-export function isAuthError(message: string | undefined): boolean {
-  return !!message && /^(NOAUTH|WRONGPASS)/.test(message);
-}
 
 /** The scheme's canonical consumption key. Never reformat this. */
 export function replayKey(network: string, paymentHash: string): string {
@@ -122,68 +118,36 @@ export function replayKey(network: string, paymentHash: string): string {
 // Valkey (RESP over a plain socket — no client dependency)
 // ---------------------------------------------------------------------------
 
-export interface ValkeyOptions {
-  host: string;
-  port: number;
-  /** Read from a mounted file by the loader; never logged. */
-  password?: string;
-  connectTimeoutMs?: number;
-  commandTimeoutMs?: number;
-}
-
-interface RespReply {
-  kind: "simple" | "error" | "integer" | "bulk" | "nil";
-  value?: string;
-}
 
 /**
- * Minimal RESP client: connect, optional AUTH, then one command per call over a
- * fresh short-lived connection.
+ * The durable replay store on Valkey.
  *
- * Per request rather than a pooled connection on purpose: a payment attempt is
- * rare, a stale pooled socket is a failure mode with no upside here, and a fresh
- * connection makes "unavailable" unambiguous. The tailnet is WireGuard-encrypted,
- * so plain `redis://` is acceptable and documented as such.
+ * The wire client is shared (`valkey.ts`), so the replay store, the token store
+ * and the mint budget authenticate and time out identically. Failure is closed:
+ * any error, including a timeout or a NOAUTH, is `unavailable` rather than an
+ * assumed success.
  */
 export class ValkeyReplayStore implements ReplayStore {
-  private readonly options: Required<Omit<ValkeyOptions, "password">> & { password?: string };
+  private readonly client: ValkeyClient;
 
   constructor(options: ValkeyOptions) {
-    this.options = {
-      host: options.host,
-      port: options.port,
-      password: options.password,
-      connectTimeoutMs: options.connectTimeoutMs ?? 2000,
-      commandTimeoutMs: options.commandTimeoutMs ?? 2000,
-    };
+    this.client = new ValkeyClient(options);
   }
 
   async claim(network: string, paymentHash: string, ttlSeconds: number): Promise<ClaimResult> {
     const key = replayKey(network, paymentHash);
-    let socket: Socket | null = null;
-    try {
-      socket = await this.connect();
-      if (this.options.password) {
-        const auth = await this.command(socket, ["AUTH", this.options.password]);
-        if (auth.kind === "error") return "unavailable";
-      }
-      // Atomic fail-on-exists with a per-entry expiry.
-      const reply = await this.command(socket, [
-        "SET",
-        key,
-        "1",
-        "NX",
-        "EX",
-        String(Math.max(1, Math.ceil(ttlSeconds))),
-      ]);
-      if (reply.kind === "nil") return "duplicate";
-      if (reply.kind === "simple" && reply.value === "OK") return "claimed";
-      return "unavailable";
-    } catch {
-      return "unavailable";
-    } finally {
-      socket?.destroy();
-    }
+    // Atomic fail-on-exists with a per-entry expiry.
+    const reply = await this.client.run([
+      "SET",
+      key,
+      "1",
+      "NX",
+      "EX",
+      String(Math.max(1, Math.ceil(ttlSeconds))),
+    ]);
+    if (reply.kind === "nil") return "duplicate";
+    if (reply.kind === "simple" && reply.value === "OK") return "claimed";
+    return "unavailable";
   }
 
   /**
@@ -192,104 +156,13 @@ export class ValkeyReplayStore implements ReplayStore {
    * write fails.
    */
   async health(): Promise<StoreHealth> {
-    let socket: Socket | null = null;
-    try {
-      socket = await this.connect();
-      if (this.options.password) {
-        const auth = await this.command(socket, ["AUTH", this.options.password]);
-        if (auth.kind === "error") return isAuthError(auth.value) ? "auth" : "unreachable";
-      }
-      const reply = await this.command(socket, ["PING"]);
-      if (reply.kind === "error") return isAuthError(reply.value) ? "auth" : "unreachable";
-      return reply.kind === "simple" && reply.value === "PONG" ? "ok" : "unreachable";
-    } catch {
-      return "unreachable";
-    } finally {
-      socket?.destroy();
-    }
+    return this.client.ping();
   }
 
   close(): void {
     // Nothing pooled to close.
   }
-
-  private connect(): Promise<Socket> {
-    return new Promise((resolve, reject) => {
-      const socket = connect({ host: this.options.host, port: this.options.port });
-      const timer = setTimeout(() => {
-        socket.destroy();
-        reject(new Error("valkey connect timeout"));
-      }, this.options.connectTimeoutMs);
-      socket.once("error", (err) => {
-        clearTimeout(timer);
-        socket.destroy();
-        reject(err);
-      });
-      socket.once("connect", () => {
-        clearTimeout(timer);
-        socket.setTimeout(this.options.commandTimeoutMs, () => {
-          socket.destroy();
-        });
-        resolve(socket);
-      });
-    });
-  }
-
-  private command(socket: Socket, args: string[]): Promise<RespReply> {
-    return new Promise((resolve, reject) => {
-      let buffer = Buffer.alloc(0);
-      const onData = (chunk: Buffer) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        const parsed = parseResp(buffer);
-        if (!parsed) return;
-        socket.off("data", onData);
-        socket.off("error", onError);
-        resolve(parsed.reply);
-      };
-      const onError = (err: Error) => {
-        socket.off("data", onData);
-        reject(err);
-      };
-      socket.on("data", onData);
-      socket.once("error", onError);
-      socket.write(encodeResp(args));
-    });
-  }
 }
 
-function encodeResp(args: string[]): Buffer {
-  const parts = [Buffer.from(`*${args.length}\r\n`, "ascii")];
-  for (const arg of args) {
-    const body = Buffer.from(arg, "utf8");
-    parts.push(Buffer.from(`$${body.length}\r\n`, "ascii"), body, Buffer.from("\r\n", "ascii"));
-  }
-  return Buffer.concat(parts);
-}
-
-/** Parse one RESP reply from the front of `buffer`; null when incomplete. */
-export function parseResp(buffer: Buffer): { reply: RespReply; rest: Buffer } | null {
-  if (buffer.length === 0) return null;
-  const type = String.fromCharCode(buffer[0]);
-  const eol = buffer.indexOf("\r\n");
-  if (eol === -1) return null;
-  const line = buffer.subarray(1, eol).toString("utf8");
-  const rest = buffer.subarray(eol + 2);
-
-  switch (type) {
-    case "+":
-      return { reply: { kind: "simple", value: line }, rest };
-    case "-":
-      return { reply: { kind: "error", value: line }, rest };
-    case ":":
-      return { reply: { kind: "integer", value: line }, rest };
-    case "$": {
-      const len = Number(line);
-      if (len === -1) return { reply: { kind: "nil" }, rest };
-      if (!Number.isInteger(len) || len < 0) return { reply: { kind: "error", value: "bad bulk" }, rest };
-      if (rest.length < len + 2) return null;
-      return { reply: { kind: "bulk", value: rest.subarray(0, len).toString("utf8") }, rest: rest.subarray(len + 2) };
-    }
-    default:
-      return { reply: { kind: "error", value: `unknown RESP type ${type}` }, rest };
-  }
-}
+export { parseResp, isAuthError };
+export type { ValkeyOptions };

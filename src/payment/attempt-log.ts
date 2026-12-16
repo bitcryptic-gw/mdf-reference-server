@@ -23,10 +23,26 @@ export type AttemptOutcome =
   | "verify_fail"
   | "error";
 
+/**
+ * How the lnbtc rail behaved on this request. `not_offered_route` means the path
+ * is not priced in bitcoin at all, which is information worth keeping separate
+ * from "it was priced and something went wrong".
+ */
+export type LnbtcOutcome =
+  | "offered"
+  | "omitted_timeout"
+  | "omitted_capacity"
+  | "omitted_rate_limited"
+  | "omitted_degraded"
+  | "omitted_error"
+  | "not_offered_route";
+
 export interface AttemptRecord {
   ts: string;
   event: "payment_attempt";
   path: string;
+  /** Present on every priced request, for both rails. */
+  lnbtc?: LnbtcOutcome;
   /** Rail label, e.g. `exact/eip155:8453`; omitted when no rail was selected. */
   rail?: string;
   /** The header NAME only. */
@@ -43,6 +59,7 @@ export interface AttemptRecord {
 export interface AttemptInput {
   path: string;
   rail?: string;
+  lnbtc?: LnbtcOutcome;
   /** Header names actually present on the request. */
   headers: { paymentSignature?: string | null; xPayment?: string | null };
   outcome: AttemptOutcome;
@@ -85,6 +102,7 @@ export function attemptRecord(input: AttemptInput): AttemptRecord {
     ms: Math.max(0, now - input.startedAtMs),
   };
   if (input.rail) record.rail = input.rail;
+  if (input.lnbtc) record.lnbtc = input.lnbtc;
   if (input.reason) record.reason = input.reason.slice(0, 64);
   if (input.client) record.client = input.client;
   return record;

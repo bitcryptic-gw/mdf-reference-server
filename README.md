@@ -6,7 +6,7 @@ A self-hostable server that serves markdown natively to AI agents via HTTP conte
 
 **Live demo:** https://mdf-demo.bitcryptic.com
 **Spec:** https://github.com/bitcryptic-gw/mdf (v0.3.1)
-**Status:** server **0.3.0** — the x402 v2 hard cut. Two rails are live in production: USDC on Base (`exact`, `eip155:8453`) settled through x402 v2 facilitators, and Bitcoin Lightning (`exact`, `lnbtc`) with invoices minted over NWC and preimages verified locally. There is no v1 mode: `X-PAYMENT` and L402 are not supported. See [CHANGELOG.md](CHANGELOG.md).
+**Status:** server **0.3.1** — the x402 v2 hard cut, plus a cheap and bounded Lightning mint path. Two rails are live in production: USDC on Base (`exact`, `eip155:8453`) settled through x402 v2 facilitators, and Bitcoin Lightning (`exact`, `lnbtc`) with invoices minted over NWC and preimages verified locally. There is no v1 mode: `X-PAYMENT` and L402 are not supported. See [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -142,11 +142,27 @@ pricing:
 
 **Lightning (`exact`, `lnbtc`).** Invoices are minted over Nostr Wallet Connect (`make_invoice`) with the request's description hash and an expiry equal to `payment.max_timeout_seconds`, and preimages are verified locally. Replays are refused across instances and restarts through the shared Valkey store. The NWC connection must not hold a spending permission: a credential that reports `pay_invoice`, `pay_keysend`, or any method outside the invoice-minting allowlist makes the process **exit 1** at startup. An unreachable relay or wallet is different — the process starts with the rail degraded and re-checks on the invoice breaker's backoff. The rail is advertised only once the receiver node key is known (from `get_info` or `lightning.node_pubkey`).
 
+Minting is **pooled and bounded** (0.3.1). One WebSocket per relay lives for the life of the process and carries many requests, each its own subscription, matched to its own response by request id. The whole `make_invoice` is bounded by `lightning.nwc.mint_timeout_ms` (default 2 s); on expiry the rail is omitted, the timeout is counted, and a late invoice is discarded. A mint timeout or error opens the invoice breaker, and while it is open no mint is attempted; recovery is proven by one probe mint, because `get_info` alone answers happily from a wallet whose invoice path is stalled.
+
 A degraded rail is left out of `accepts[]` and the other rails are unaffected. If no rail can be offered, the response is `503` with `Retry-After`, never a 402 with an empty `accepts[]`.
 
 ### Lightning (lnbtc)
 
-Set `lightning.enabled: true`, mount `nwc_uri`, and add an `lnbtc` rail to a section. The connection needs invoice minting (`make_invoice`), not a spending scope. See `mdf.yaml` for a complete example, including the mint rate limits and breaker backoff.
+Set `lightning.enabled: true`, mount `nwc_uri`, and add an `lnbtc` rail to a section. The connection needs invoice minting (`make_invoice`) **and `get_info`**, not a spending scope: `get_info` is how the receiver node key is resolved, and a connection without it leaves the rail unofferable until an invoice is minted.
+
+Three mint ceilings, and they are deliberately in different places:
+
+| key | default | scope | what it bounds |
+|---|---|---|---|
+| `lightning.mint.global_burst` / `global_per_minute` | 60 / 180 | **shared across instances** (Valkey) | total minting |
+| `lightning.mint.per_client_burst` / `per_client_per_minute` | 8 / 24 | per instance, keyed on the client address | one caller's share |
+| `lightning.mint.max_outstanding` | 240 | **shared** | minted-but-unexpired invoices held by the receiver node |
+
+Exhausting any of them omits the `lnbtc` rail, never the whole request. If the shared store cannot answer, the rail is omitted — the same fail-closed posture as the replay store.
+
+**Relay placement matters more than any other setting.** The mint is a round trip to the wallet over Nostr. On the demo, a relay next to Alby Hub took the external `lnbtc` 402 from a 1,774 ms median to a few hundred milliseconds (`mdf-lnbtc-mint-on-intent-phase1-2026-12-14`). Point the NWC URI at one relay (`deploy/nwc-relay-filter.sh`), put that relay near the hub, and keep the hub's `RELAY` list containing it. `deploy/RUNBOOK-0.3.1.md` has the ACL, connection and URI steps.
+
+See `mdf.yaml` for a complete example, including the mint limits and breaker backoff.
 
 ### Token tier
 
@@ -169,11 +185,12 @@ The token is scoped to that section and sent as `Authorization: Bearer <token>`.
 `/health` on the **main port** returns 200 while the content directory is readable and the data directory writable, 503 otherwise, with:
 
 - `status` — `ok` / `unavailable`
-- `version` — the server release version (`0.3.0`)
+- `version` — the server release version (`0.3.1`)
 - `rails[]` — one `{"rail":"<network>","status":"ok|degraded"}` per configured rail
 - `token_store` — `{"status":"ok"}` or `{"status":"unavailable","category":"auth|unreachable"}`
 - `replay_store` — same shape, present only when Valkey is configured
 - `lightning` — breaker/gate detail, present only while that rail is degraded
+- `lnbtc` — mint counters, present when the rail is configured: `mints_5m`, `mint_timeouts_5m`, `omitted_5m` (by reason), `outstanding`, `max_outstanding`, `breaker`. An open breaker also marks the rail `degraded` in `rails[]`, so `/health` and the 402 agree.
 
 A single degraded rail does not change the HTTP status, so a load balancer does not pull an instance that is still selling its other rails. The image's Docker `HEALTHCHECK` probes `/health`.
 
@@ -193,6 +210,7 @@ A Caddy snippet is in `caddy/Caddyfile`. Inside the compose network, proxy to `m
 | x402 v2 `PaymentRequired` 402 (`PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE`) | ✅ |
 | USDC on Base via v2 facilitator legs, on-chain confirmation | ✅ |
 | Lightning `lnbtc` via NWC, shared replay store | ✅ |
+| Pooled relay sockets, bounded mint, shared mint budget, mint counters | ✅ (0.3.1) |
 | Multi-rail sections (`/showcase/**`) | ✅ |
 | Token tier (`access: token`, Valkey-backed, idempotent issuance) | ✅ |
 | Per-rail `/health` | ✅ |

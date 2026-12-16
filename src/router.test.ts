@@ -26,6 +26,9 @@ import { join } from "path";
 import { handleRequest } from "./router.ts";
 import { FacilitatorPool } from "./payment/facilitator.ts";
 import { LnbtcGate } from "./payment/lnbtc/availability.ts";
+import { MemoryMintBudget } from "./payment/lnbtc/mint-budget.ts";
+import { computeRequestHash } from "./payment/lnbtc/binding.ts";
+import { createHash } from "node:crypto";
 import { MemoryTokenStore, validateToken } from "./auth/token-store.ts";
 import type { LoadedConfig, LnbtcRuntime } from "./config/loader.ts";
 
@@ -117,10 +120,17 @@ function makeLnbtc(mode: "available" | "rate_limited" | "degraded"): LnbtcRuntim
       tryTake: () =>
         mode === "rate_limited" ? { ok: false, retryAfterSeconds: 7 } : { ok: true },
     },
+    budget: new MemoryMintBudget({ capacity: 60, perMinute: 180, maxOutstanding: 240 }),
     replay: { claim: async () => "claimed", health: async () => "ok", close: () => {} },
     invoiceExpirySeconds: 300,
+    metrics: { recordMint: () => {}, recordTimeout: () => {}, recordOmission: () => {}, snapshot: () => ({}) },
+    mintTimeoutMs: 2000,
+    maxOutstanding: 240,
     breaker: { initialBackoffMs: 5000, maxBackoffMs: 300000 },
     breakerRuntime: {
+      isOpen: () => false,
+      recordFailure: () => {},
+      recordSuccess: () => {},
       retryAfterSeconds: () => 7,
       snapshot: () => ({
         status: "degraded",
@@ -260,8 +270,11 @@ function callsTo(sub: string): Call[] {
 // ---------------------------------------------------------------------------
 
 /** The configured 402 offer for a path, as JSON. */
-async function offerFor(path: string): Promise<Record<string, unknown>> {
-  const res = await request(path, { headers: { Accept: "text/markdown" } });
+async function offerFor(
+  path: string,
+  config: LoadedConfig = loaded
+): Promise<Record<string, unknown>> {
+  const res = await request(path, { headers: { Accept: "text/markdown" } }, config);
   assertEquals(res.status, 402, `expected a 402 offer for ${path}`);
   return (await res.json()) as Record<string, unknown>;
 }
@@ -1010,6 +1023,150 @@ await test("a forged payload with someone else's identity cannot use their pendi
 // ---------------------------------------------------------------------------
 
 (globalThis as unknown as { fetch: unknown }).fetch = realFetch;
+
+
+// ---------------------------------------------------------------------------
+// The scheme invariant, and the log that makes the rail observable
+// ---------------------------------------------------------------------------
+
+console.log("\nlnbtc offer invariant and attempt log\n");
+
+await test("an unpaid 402 still carries a fresh, unique, request-bound invoice", async () => {
+  const mints: Array<{ hash: string; invoice: string }> = [];
+  const config = makeLoaded({ lnbtc: "available" });
+  config.lnbtc!.client = {
+    makeInvoice: async (params: { descriptionHash: string }) => {
+      const n = mints.length;
+      // Distinct lengths and tails, like the real 533-char invoices.
+      const invoice = `lnbc10n1p${"q".repeat(40 + n)}${String(n).padStart(4, "0")}`;
+      mints.push({ hash: params.descriptionHash, invoice });
+      return { invoice, paymentHash: `${n}`.repeat(64).slice(0, 64) };
+    },
+  } as unknown as LnbtcRuntime["client"];
+
+  const first = await offerFor("/micropayment/intro", config);
+  const second = await offerFor("/micropayment/intro", config);
+  const firstEntry = (first.accepts as Array<Record<string, any>>)[0];
+  const secondEntry = (second.accepts as Array<Record<string, any>>)[0];
+
+  assertEquals(mints.length, 2, "one mint per unpaid challenge");
+  assert(firstEntry.extra.invoice !== secondEntry.extra.invoice, "two challenges, two invoices");
+  assertEquals(
+    firstEntry.extra.requestHash,
+    secondEntry.extra.requestHash,
+    "the same request has the same binding"
+  );
+
+  const expected = computeRequestHash({
+    method: "GET",
+    url: "https://example.com/micropayment/intro",
+    headers: { accept: "text/markdown" },
+    boundHeaders: ["accept"],
+  });
+  assertEquals(firstEntry.extra.requestHash, expected.requestHash, "the binding is this request's");
+  assertEquals(mints[0].hash, expected.requestHash, "the invoice commits to that binding");
+  assertEquals(firstEntry.extra.invoice, mints[0].invoice, "the offer carries the invoice that was minted");
+  assertEquals(mints[0].invoice, firstEntry.extra.invoice, "no substitution");
+});
+
+await test("the attempt log says offered for a priced lnbtc request", async () => {
+  const { res, lines } = await captureLogs(() =>
+    handleRequest(
+      new Request("https://example.com/micropayment/intro", { headers: { Accept: "text/markdown" } }),
+      makeLoaded({ lnbtc: "available" })
+    )
+  );
+  assertEquals(res.status, 402, "unpaid");
+  const attempt = lines.find((l) => l.event === "payment_attempt");
+  assertEquals(attempt?.lnbtc, "offered", "the rail is named in the log");
+});
+
+await test("a USDC-only route logs not_offered_route, and a free route logs no lnbtc field", async () => {
+  const priced = await captureLogs(() =>
+    handleRequest(
+      new Request("https://example.com/premium/deep-dive", { headers: { Accept: "text/markdown" } }),
+      makeLoaded({ lnbtc: "available" })
+    )
+  );
+  const pricedAttempt = priced.lines.find((l) => l.event === "payment_attempt");
+  assertEquals(pricedAttempt?.lnbtc, "not_offered_route", "no lnbtc rail on this path");
+
+  const free = await captureLogs(() =>
+    handleRequest(
+      new Request("https://example.com/docs/getting-started", { headers: { Accept: "text/markdown" } }),
+      makeLoaded({ lnbtc: "available" })
+    )
+  );
+  const freeAttempt = free.lines.find((l) => l.event === "payment_attempt");
+  assertEquals(freeAttempt, undefined, "free content is not a payment attempt");
+});
+
+await test("a degraded rail is logged as omitted_degraded on the 503 path", async () => {
+  const { res, lines } = await captureLogs(() =>
+    handleRequest(
+      new Request("https://example.com/micropayment/intro", { headers: { Accept: "text/markdown" } }),
+      makeLoaded({ lnbtc: "degraded" })
+    )
+  );
+  assertEquals(res.status, 503, "nothing offerable");
+  assert(!!res.headers.get("retry-after"), "a retry hint accompanies the 503");
+  const attempt = lines.find((l) => l.event === "payment_attempt");
+  assertEquals(attempt?.lnbtc, "omitted_degraded", "reason in the log");
+});
+
+await test("a paid retry may reuse its own invoice (the one dynamic field)", async () => {
+  // The client paid the invoice it was offered; the server would mint a new one
+  // for the retry. Settlement must follow the accepted invoice, not a fresh mint.
+  const config = makeLoaded({ lnbtc: "available" });
+  const preimage = "11".repeat(32);
+  const paymentHash = createHash("sha256").update(Buffer.from(preimage, "hex")).digest("hex");
+  const binding = computeRequestHash({
+    method: "GET",
+    url: "https://example.com/micropayment/intro",
+    headers: { accept: "text/markdown" },
+    boundHeaders: ["accept"],
+  });
+  const decoded = {
+    currency: "bc" as const,
+    amountMsat: 1000,
+    timestamp: Math.floor(Date.now() / 1000) - 5,
+    expirySeconds: 300,
+    description: null,
+    descriptionHash: binding.requestHash,
+    paymentHash,
+    payeePubkeyField: NODE,
+    signingKey: NODE,
+    features: [],
+    fullyParsed: true,
+  };
+  config.lnbtc!.decodeInvoiceFrom = () => decoded;
+
+  const offer = await offerFor("/micropayment/intro", config);
+  const accepted = (offer.accepts as Array<Record<string, any>>)[0];
+  const acceptedWithRealInvoice = {
+    ...accepted,
+    extra: { ...accepted.extra, invoice: "lnbc10n1pthisWasPaid", requestHash: binding.requestHash },
+  };
+  const payload = {
+    x402Version: 2,
+    accepted: acceptedWithRealInvoice,
+    payload: { preimage },
+  };
+  const header = Buffer.from(JSON.stringify(payload)).toString("base64");
+
+  const res = await request("/micropayment/intro", {
+    headers: { Accept: "text/markdown", "PAYMENT-SIGNATURE": header },
+  }, config);
+  assertEquals(res.status, 200, `the paid retry is served: ${res.status}`);
+  assert(!!res.headers.get("PAYMENT-RESPONSE"), "PAYMENT-RESPONSE is present");
+  const settlement = JSON.parse(
+    Buffer.from(res.headers.get("PAYMENT-RESPONSE")!, "base64").toString("utf8")
+  ) as Record<string, unknown>;
+  assertEquals(settlement.transaction, paymentHash, "settled on the accepted invoice's hash");
+  assertEquals(settlement.network, LNBTC, "network");
+  assert(!("payer" in settlement), "Lightning omits payer");
+});
+
 
 console.log(`\n${passed + failed} tests: ${passed} passed, ${failed} failed\n`);
 if (failed > 0) process.exit(1);

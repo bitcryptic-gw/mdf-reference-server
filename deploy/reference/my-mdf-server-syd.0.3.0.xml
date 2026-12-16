@@ -2,7 +2,7 @@
 <Container version="2">
   <Name>mdf-server-syd</Name>
   <Repository>bitcryptic/mdf-reference-server@sha256:60afaa2732304116369ae761009a0ca00f69c65c6c4054da723ad9f3a6815e44</Repository>
-  <Registry>https://hub.docker.com/r/bitcryptic/mdf-server</Registry>
+  <Registry>https://hub.docker.com/r/bitcryptic/mdf-reference-server</Registry>
   <Network>bridge</Network>
   <MyIP/>
   <MyMAC/>

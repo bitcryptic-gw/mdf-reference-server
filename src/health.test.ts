@@ -72,7 +72,7 @@ const USDC_SEPOLIA = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
 const LNBTC = "lnbtc:000000000019d6689c085ae165831e93";
 
 /** A minimal lnbtc runtime: only the fields /health reads. */
-function lnbtcRuntime(available: boolean): LnbtcRuntime {
+function lnbtcRuntime(available: boolean, breakerOpen = false): LnbtcRuntime {
   const gate = new LnbtcGate({ enabled: true });
   if (available) {
     gate.applyCheck({ status: "pass", methods: ["make_invoice"], unverified: false });
@@ -85,11 +85,42 @@ function lnbtcRuntime(available: boolean): LnbtcRuntime {
     payeePubkey: "02" + "ab".repeat(32),
     gate,
     invoiceExpirySeconds: 300,
+    maxOutstanding: 240,
+    budget: {
+      takeGlobal: async () => "ok",
+      reserve: async () => "ok",
+      adopt: async () => {},
+      release: async () => {},
+      outstanding: async () => 3,
+      health: async () => "ok",
+      close: () => {},
+    },
+    metrics: {
+      recordMint: () => {},
+      recordTimeout: () => {},
+      recordOmission: () => {},
+      snapshot: (max: number) => ({
+        mints_5m: 12,
+        mint_timeouts_5m: 1,
+        omitted_5m: { timeout: 1, capacity: 2, rate_limited: 0, degraded: 0, error: 0 },
+        max_outstanding: max,
+      }),
+    },
+    breakerRuntime: {
+      isOpen: () => breakerOpen,
+      snapshot: () => ({ status: breakerOpen ? "degraded" : "ok" }),
+      retryAfterSeconds: () => (breakerOpen ? 5 : null),
+    },
   } as unknown as LnbtcRuntime;
 }
 
 function makeLoaded(
-  options: { contentDir?: string; lnbtcAvailable?: boolean; withLnbtc?: boolean } = {}
+  options: {
+    contentDir?: string;
+    lnbtcAvailable?: boolean;
+    withLnbtc?: boolean;
+    breakerOpen?: boolean;
+  } = {}
 ): LoadedConfig {
   const contentDir = options.contentDir ?? CONTENT_DIR;
   const sections: Record<string, unknown> = {
@@ -140,7 +171,9 @@ function makeLoaded(
     facilitator: null,
     pool: null,
     replayStore: options.withLnbtc ? new MemoryReplayStore() : null,
-    lnbtc: options.withLnbtc ? lnbtcRuntime(options.lnbtcAvailable ?? true) : null,
+    lnbtc: options.withLnbtc
+      ? lnbtcRuntime(options.lnbtcAvailable ?? true, options.breakerOpen ?? false)
+      : null,
     valkey: null,
   } as LoadedConfig;
 }
@@ -289,6 +322,42 @@ await test("an unavailable replay store degrades the lnbtc rail and says which k
 // ---------------------------------------------------------------------------
 
 rmSync(dataDir, { recursive: true, force: true });
+
+await test("the lnbtc block carries the mint counters and no identifiers", async () => {
+  const { body: text } = await getHealth(makeLoaded({ withLnbtc: true }));
+  const body = JSON.parse(text) as {
+    lnbtc?: {
+      mints_5m?: number;
+      mint_timeouts_5m?: number;
+      omitted_5m?: Record<string, number>;
+      outstanding?: number;
+      max_outstanding?: number;
+      breaker?: string;
+    };
+  };
+  assertEquals(body.lnbtc?.mints_5m, 12, "mints in the window");
+  assertEquals(body.lnbtc?.mint_timeouts_5m, 1, "timeouts in the window");
+  assertEquals(body.lnbtc?.omitted_5m?.capacity, 2, "omissions by reason");
+  assertEquals(body.lnbtc?.outstanding, 3, "live invoices from the shared store");
+  assertEquals(body.lnbtc?.max_outstanding, 240, "the configured ceiling");
+  assertEquals(body.lnbtc?.breaker, "ok", "breaker state");
+  assert(!/invoice|nwc|secret|client|ip"/i.test(JSON.stringify(body.lnbtc)), "counters only, no identifiers");
+});
+
+await test("an open breaker degrades the rail in rails[] and in the lnbtc block", async () => {
+  const { body: text } = await getHealth(makeLoaded({ withLnbtc: true, breakerOpen: true }));
+  assert(
+    text.includes(`"rail":"${LNBTC}","status":"degraded"`),
+    `an open breaker must not read "ok": ${text}`
+  );
+  const body = JSON.parse(text) as { lnbtc?: { breaker?: string } };
+  assertEquals(body.lnbtc?.breaker, "degraded", "breaker state is reported");
+});
+
+await test("no lnbtc block without an lnbtc runtime", async () => {
+  const { body: text } = await getHealth(makeLoaded());
+  assert(!text.includes('"lnbtc":{'), `free-only deployments must not grow a block: ${text}`);
+});
 
 console.log(`\n${passed + failed} tests: ${passed} passed, ${failed} failed\n`);
 if (failed > 0) process.exit(1);

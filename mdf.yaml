@@ -122,10 +122,21 @@ lightning:
   # node_pubkey is the qrcode's payTo. Omitted: it is read from get_info at
   # startup, so the rail stays unavailable rather than advertising a wrong key.
   mint:
+    # Shared across instances through Valkey, so the effective ceiling is this
+    # number, not twice it behind Caddy.
     global_per_minute: 180
     global_burst: 60
+    # Per instance on purpose: one caller's burst must not suppress everyone's.
     per_client_per_minute: 24
     per_client_burst: 8
+    # Minted-but-live invoices held by the hub. 240 is ~80 s of the global
+    # budget at full rate and twice what one client can reach inside the 300 s
+    # invoice expiry, so normal traffic never touches it.
+    max_outstanding: 240
+  # The whole make_invoice exchange, connect included. Past this the rail is
+  # omitted, the timeout is counted, and a late invoice is discarded.
+  nwc:
+    mint_timeout_ms: 2000
   breaker_initial_backoff_seconds: 5
   breaker_max_backoff_seconds: 300
 
