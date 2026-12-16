@@ -2,7 +2,7 @@
 
 ## 0.3.1 — a cheap and bounded lnbtc mint path
 
-_Released 2026-12-16. Tests: 413 passing, 0 failing (`bun run test`)._
+_Released 2026-12-17. Tests: 413 passing, 0 failing (`bun run test`)._
 
 Server-only release: no spec change. Every unpaid challenge still gets a fresh
 BOLT11 invoice bound to the request, exactly as `exact`/`lnbtc` requires. What
@@ -14,11 +14,15 @@ Measured on the demo (`mdf-lnbtc-mint-on-intent-phase1-2026-12-14`,
 from a **1,774 ms median (p95 1,887 ms)** to **648 ms median (p95 696 ms)**.
 The Stage B measurement used a different egress IP from Phase 1, so it is not
 strictly like-for-like; the server-side handler time was **525–586 ms** across
-the ten mints. The relay hop was ~1.6 s of the Phase 1 figure; the rest was a
-per-mint WebSocket handshake and the response timeout being 10 s.
+the ten mints. In Phase 1, ~1.6 s of each unpaid Lightning 402 was the mint
+itself: a fresh WebSocket handshake to the configured relays on every request
+(Phase 1 inferred Alby's two public relays without reading the URI). The old
+10 s response timeout only bounded the worst case; now the pooled socket to a
+relay beside the hub removes the handshake and the distance, and
+`mint_timeout_ms` caps the worst case at 2 s.
 
 Live acceptance on the `0.3.1-rc.1` image, released byte-identically as `0.3.1`
-on 2026-12-16: a live 1-sat Lightning payment settled (HTTP 200,
+on 2026-12-17: a live 1-sat Lightning payment settled (HTTP 200,
 `PAYMENT-RESPONSE` with the payment hash and no `payer`), and an identical
 replay was refused (`402 replay_rejected`) on both demo hosts, proving the
 shared Valkey replay store. Ten unpaid challenges produced ten distinct
