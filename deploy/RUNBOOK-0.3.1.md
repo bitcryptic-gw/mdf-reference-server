@@ -1,7 +1,7 @@
 # Reference server 0.3.1 — deploy runbook
 
-**For:** Gary. **Written by:** OC, 2026-12-14.
-**Image:** `bitcryptic/mdf-reference-server:0.3.1-rc.1` (digest below).
+**For:** Gary. **Written by:** OC, 2026-12-14; corrected 2026-12-16 after the live deploy.
+**Image:** `bitcryptic/mdf-reference-server:0.3.1` (byte-identical retag of the live-accepted `0.3.1-rc.1`; digest below).
 **Scope:** the `lnbtc` mint path only. No spec change, no client change, no
 change to USDC, free content or the token tier.
 
@@ -9,8 +9,42 @@ The one-sentence version: **give the demo one relay next to Alby Hub, point each
 instance's NWC connection at it, and add the two new config keys.** That is what
 turns a 1.7 s unpaid Lightning 402 into a few hundred milliseconds.
 
-Everything here is Gary's to run. OC pre-pulled the image on `unraid-syd` only
-and changed nothing else.
+Everything here is Gary's to run. The rc.1 image was pre-pulled on `unraid-syd` only
+and nothing else was changed.
+
+## Corrections after the live deploy (2026-12-16)
+
+These are the places where the deploy differed from this runbook, or where a
+step was incomplete. Each is folded into the relevant section below too.
+
+- **ACL:** no `hosts` alias. Grant by existing tailnet node names:
+  `{ "src": ["mdf-server-syd","mdf-server-prod"], "dst": ["x402tip-relay-syd"], "ip": ["tcp:7777"] }`.
+- **SSH targets:** the containers have no `sshd`. SSH to the Unraid hosts
+  (`root@unraid-syd`, `root@unraid-public`) and use `docker exec`. The relay
+  reachability check runs **inside** the container, because the ACL source is
+  the container's tailnet identity. Container names are `mdf-server-syd`
+  (lowercase) and `MDF-Server-Prod` (mixed case).
+- **Validate command:** the loader requires `content.dir` to exist, so mount
+  `content/` as well as `mdf.yaml` and `data/`, plus the **four individual
+  secret files** (`nwc_uri`, `oracle_pubkey`, `valkey_password`,
+  `wallet_address`) — not the whole `secrets/` directory, which would also
+  expose the rollback copy.
+- **Merge order and drift:** the drift checker compares repo `main` against
+  both hosts and hashes `mdf.yaml` **including comments**. Any `mdf.yaml` change
+  must land on `main` and on both hosts, byte-identical apart from the `legs`
+  order, on the same day, or the checker goes red. Merge the PR before or with
+  the config change, not after.
+- **Kuma:** the new `/health` block contains the literal key
+  `omitted_5m.degraded`, so any inverted-keyword `degraded` monitor goes red.
+  Use `"status":"degraded"`, or for lnbtc only
+  `"rail":"lnbtc:000000000019d6689c085ae165831e93","status":"degraded"`.
+- **Install hygiene:** use one temp-file name per host, or finish each host's
+  install before filtering the next URI. A mistyped `scp` target can otherwise
+  land one host's credential on the other.
+- **Rollback:** the 0.2.9 rollback is retired (its token was deleted
+  2026-11-14 and the 0.3.0 connections were revoked 2026-12-16). The rollback
+  for 0.3.1 is the 0.3.0 digest, with the same `mdf.yaml` and the current
+  connections.
 
 ---
 
@@ -18,12 +52,17 @@ and changed nothing else.
 
 | thing | value |
 |---|---|
-| Image | `bitcryptic/mdf-reference-server:0.3.1-rc.1` |
+| Image | `bitcryptic/mdf-reference-server:0.3.1` (same digest as `0.3.1-rc.1`) |
 | Image digest | `sha256:b03776aad6976e0812077d75d28abf57c87ddc50e5482ee7deab971a6498ba65` (multi-arch index; amd64 `sha256:6f58a49f…`, arm64 `sha256:7e5e6ae2…`) |
 | Rollback image | `bitcryptic/mdf-reference-server@sha256:60afaa2732304116369ae761009a0ca00f69c65c6c4054da723ad9f3a6815e44` (0.3.0) |
 | Hosts | `mdf-server-syd` (unraid-syd, tailnet 100.83.122.107), `MDF-Server-Prod` (unraid-public, tailnet `mdf-server-prod`, 100.126.109.83) |
 | Relay | `x402tip-relay-syd` on unraid-syd (already exists for x402tip), tailnet node, tcp:7777 |
 | Relay created by | x402tip's 2026-12-08 cutover; the hub already lists it in `RELAY` |
+
+**SSH targets:** the containers have no `sshd`. SSH to the Unraid hosts
+(`root@unraid-syd`, `root@unraid-public`) and run in-container commands with
+`docker exec` using the exact container names `mdf-server-syd` (lowercase) and
+`MDF-Server-Prod` (mixed case).
 
 **Do these in order.** Steps 1–5 are non-destructive: the old connections and URI
 files stay in place until step 9's acceptance passes.
@@ -61,23 +100,16 @@ belongs.
 
 ## 2. Tailnet ACL grant
 
-The two demo nodes need tcp:7777 to the relay, and nothing broader. Proposed
-diff, in the same style as the existing demo grants (`hosts` entries are
-IP-pinned, so they need updating if a node re-keys):
+The two demo nodes need tcp:7777 to the relay, and nothing broader. Use the
+existing tailnet node names directly — **no `hosts` alias** and no tag:
 
 ```jsonc
-// tailnet ACL — add the relay as a host alias (use its actual tailnet address)
-"hosts": {
-  // …existing: mdf-syd, mdf-prod, mdf-valkey, mdf-fac-syd, mdf-fac-pub…
-  "mdf-relay": "<x402tip-relay-syd tailnet address>/32"
-}
-
 "grants": [
   // …existing grants unchanged…
 
   // NEW: the demo's NWC clients reach the relay that sits next to Alby Hub.
   // Nothing else. No tag, so adding a future demo node is an explicit act.
-  { "src": ["mdf-syd", "mdf-prod"], "dst": ["mdf-relay"], "ip": ["tcp:7777"] }
+  { "src": ["mdf-server-syd", "mdf-server-prod"], "dst": ["x402tip-relay-syd"], "ip": ["tcp:7777"] }
 ]
 ```
 
@@ -87,15 +119,17 @@ Notes:
   tcp:7777; this grant is additive and does not widen those.
 - The relay has no public port and no TLS certificate. `ws://` on the tailnet is
   the intended transport, and `nwc-uri.ts` accepts it.
-- Verify from each demo node **before** touching any config:
+- The containers have no `sshd`, so SSH to the Unraid host and run the check
+  **inside** the container (the ACL source is the container's tailnet identity):
 
   ```bash
-  ssh root@mdf-server-syd  'curl -sS --max-time 5 http://x402tip-relay-syd:7777 | head -c 200; echo'
-  ssh root@mdf-server-prod 'curl -sS --max-time 5 http://x402tip-relay-syd:7777 | head -c 200; echo'
+  ssh root@unraid-syd "docker exec mdf-server-syd wget -qO- -T 5 --header='Accept: application/nostr+json' http://x402tip-relay-syd:7777"
+  ssh root@unraid-public "docker exec MDF-Server-Prod wget -qO- -T 5 --header='Accept: application/nostr+json' http://x402tip-relay-syd:7777"
   ```
 
-  Each should print a NIP-11 JSON document (`{"name":"strfry",…}`). A timeout
-  means the grant or the name is wrong; stop here.
+  Each should print a NIP-11 JSON document (`"name":"x402tip relay"`, description
+  "Tailnet-only NIP-47 relay for x402tip's Alby Hub"). A timeout means the grant
+  or the name is wrong; stop here.
 
 ---
 
@@ -133,10 +167,12 @@ one the demo should use, **without ever printing it**:
 
 ```bash
 # On the Mac. pbpaste keeps the URI out of shell history.
-pbpaste > /tmp/nwc_uri.new
-chmod 600 /tmp/nwc_uri.new
+# Use a per-host temp name (e.g. /tmp/nwc_uri.syd.new) and finish that host's
+# install before filtering the next URI.
+pbpaste > /tmp/nwc_uri.syd.new
+chmod 600 /tmp/nwc_uri.syd.new
 
-deploy/nwc-relay-filter.sh /tmp/nwc_uri.new ws://x402tip-relay-syd:7777
+deploy/nwc-relay-filter.sh /tmp/nwc_uri.syd.new ws://x402tip-relay-syd:7777
 # prints: 1      (the resulting relay count; never the URI)
 ```
 
@@ -150,32 +186,36 @@ replacement URL that could smuggle a second parameter. Its tests are in
 ## 5. Install the URI on each host, host to host
 
 Copy the filtered file to the host **without pasting it into a chat, an issue, a
-libby record or shell history**:
+libby record or shell history**. SSH goes to the Unraid hosts (`unraid-syd`,
+`unraid-public`), not the containers. Use one temp-file name per host, and finish
+one host's install before filtering the next URI — a mistyped `scp` target can
+otherwise land one host's credential on the other.
 
 ```bash
 # syd
-scp /tmp/nwc_uri.new root@mdf-server-syd:/tmp/nwc_uri.new
-ssh root@mdf-server-syd '
+scp /tmp/nwc_uri.syd.new root@unraid-syd:/tmp/nwc_uri.syd.new
+ssh root@unraid-syd '
   set -e
   d=/mnt/cache/appdata/mdf-reference-server/secrets
   cp -p "$d/nwc_uri" "$d/nwc_uri.0.3.0"          # rollback copy, same owner+mode
-  install -o root -g 1000 -m 640 /tmp/nwc_uri.new "$d/nwc_uri"
-  rm -f /tmp/nwc_uri.new
+  install -o root -g 1000 -m 640 /tmp/nwc_uri.syd.new "$d/nwc_uri"
+  rm -f /tmp/nwc_uri.syd.new
   stat -c "%U:%G %a %s" "$d/nwc_uri"             # expect root:1000 640 <len>
 '
+rm -f /tmp/nwc_uri.syd.new
 
-# prod
-scp /tmp/nwc_uri.new root@mdf-server-prod:/tmp/nwc_uri.new
-ssh root@mdf-server-prod '
+# prod (only after syd is complete; filter its own URI into a distinct temp name)
+# deploy/nwc-relay-filter.sh /tmp/nwc_uri.prod.new ws://x402tip-relay-syd:7777
+scp /tmp/nwc_uri.prod.new root@unraid-public:/tmp/nwc_uri.prod.new
+ssh root@unraid-public '
   set -e
   d=/mnt/cache/appdata/MDF-Server-Prod/secrets
   cp -p "$d/nwc_uri" "$d/nwc_uri.0.3.0"
-  install -o root -g 1000 -m 640 /tmp/nwc_uri.new "$d/nwc_uri"
-  rm -f /tmp/nwc_uri.new
+  install -o root -g 1000 -m 640 /tmp/nwc_uri.prod.new "$d/nwc_uri"
+  rm -f /tmp/nwc_uri.prod.new
   stat -c "%U:%G %a %s" "$d/nwc_uri"
 '
-
-rm -f /tmp/nwc_uri.new
+rm -f /tmp/nwc_uri.prod.new
 ```
 
 `root:1000` mode 640 is not cosmetic: the server runs as uid 1000 and a 600 root
@@ -204,23 +244,38 @@ lightning:
     mint_timeout_ms: 2000     # NEW: the whole make_invoice, connect included
 ```
 
-**Validate against the 0.3.1 loader before syncing, on either host:**
+**Validate against the 0.3.1 loader before syncing, on either host.** The loader
+requires `content.dir` to exist, so mirror the live mounts: `mdf.yaml`,
+`content/` and `data/` read-only, plus the **four individual secret files**
+(`nwc_uri`, `oracle_pubkey`, `valkey_password`, `wallet_address`) — not the
+whole `secrets/` directory, which would also expose `nwc_uri.0.3.0`.
 
 ```bash
-ssh root@mdf-server-syd '
+ssh root@unraid-syd '
   docker run --rm --network none \
     -v /mnt/cache/appdata/mdf-reference-server/mdf.yaml:/app/mdf.yaml:ro \
-    -v /mnt/cache/appdata/mdf-reference-server/secrets:/run/secrets:ro \
+    -v /mnt/cache/appdata/mdf-reference-server/content:/app/content:ro \
+    -v /mnt/cache/appdata/mdf-reference-server/data:/app/data:ro \
+    -v /mnt/cache/appdata/mdf-reference-server/secrets/nwc_uri:/run/secrets/nwc_uri:ro \
+    -v /mnt/cache/appdata/mdf-reference-server/secrets/oracle_pubkey:/run/secrets/oracle_pubkey:ro \
+    -v /mnt/cache/appdata/mdf-reference-server/secrets/valkey_password:/run/secrets/valkey_password:ro \
+    -v /mnt/cache/appdata/mdf-reference-server/secrets/wallet_address:/run/secrets/wallet_address:ro \
     --entrypoint bun \
-    bitcryptic/mdf-reference-server:0.3.1-rc.1 \
+    bitcryptic/mdf-reference-server:0.3.1 \
     run /app/src/config/validate.ts /app/mdf.yaml
 '
 # expect: config ok: … rails: … lnbtc: enabled (lnbtc:…) · token store: valkey
 ```
 
 `--network none` means the check cannot touch Valkey or the wallet. Repeat with
-prod's path and prod's `mdf.yaml` (validate the file **before** copying it into
-place, e.g. mount `/tmp/mdf.yaml`).
+prod's path (`MDF-Server-Prod`) and prod's `mdf.yaml` (validate the file
+**before** copying it into place, e.g. mount `/tmp/mdf.yaml`).
+
+**Merge order and drift.** The drift checker compares repo `main` against both
+hosts and hashes `mdf.yaml` **including comments**. Any `mdf.yaml` change must
+land on `main` and on both hosts, byte-identical apart from the `legs` order, on
+the same day, or the checker goes red. Merge the PR before or with the config
+change, not after — "merge last" does not work for drift-tracked files.
 
 **Sync both hosts the same day, syd first.** A host running 0.3.1 with 0.3.0's
 config is fine (the new keys default to exactly these values); a host running
@@ -230,36 +285,38 @@ without them), so the order only affects which host gets the latency win first.
 **Drift checker: no fleet-ops change needed.** `manifest.sh` canonicalises only
 the `oracle.pubkey` placeholder and the order of `legs:`, then hashes the whole
 file. The new keys hash identically on both hosts, so the digests match. The
-checker stays green **provided both hosts get the same values** — if you tune
-`max_outstanding` or `mint_timeout_ms` on one host, change both or expect drift.
+checker stays green **provided both hosts get the same values and comments** —
+if you tune `max_outstanding` or `mint_timeout_ms` on one host, change both or
+expect drift.
 
 ---
 
 ## 7. Recreate: syd first, then prod
 
-The templates need only the image tag changed (`0.3.1-rc.1`); there is no new
+The templates need only the image tag changed (`0.3.1`); there is no new
 mount, no new port and no new env var. The repository copies are
-`deploy/reference/my-mdf-server-{syd,prod}.0.3.0.xml` — copy one to
-`…-0.3.1-rc.1.xml`, change `Repository` to
-`bitcryptic/mdf-reference-server:0.3.1-rc.1`, keep every other field.
+`deploy/reference/my-mdf-server-{syd,prod}.0.3.1.xml`, with `Repository`
+`bitcryptic/mdf-reference-server:0.3.1` — keep every other field.
 
 The image is already pulled on syd. On prod, pull before recreating:
 
 ```bash
-ssh root@mdf-server-prod 'docker pull bitcryptic/mdf-reference-server:0.3.1-rc.1'
+ssh root@unraid-public 'docker pull bitcryptic/mdf-reference-server:0.3.1'
 ```
 
 Recreate **syd** through the Unraid Docker UI (never `docker run`), then check:
 
 ```bash
-ssh root@mdf-server-syd 'docker exec MDF-Server-SYD wget -qO- http://127.0.0.1:3000/health' # name per template
+ssh root@unraid-syd 'docker exec mdf-server-syd wget -qO- http://127.0.0.1:3000/health'
 curl -sS https://mdf-demo.bitcryptic.com/health
 ```
 
 Expect `"version":"0.3.1"`, `rails[]` all `ok`, and a new `lnbtc` block with
 `"breaker":"ok"`.
 
-Then recreate **prod** the same way and re-check the public URL.
+Then recreate **prod** the same way and re-check with
+`ssh root@unraid-public 'docker exec MDF-Server-Prod wget -qO- http://127.0.0.1:3000/health'`
+and the public URL.
 
 ---
 
@@ -275,6 +332,12 @@ Then recreate **prod** the same way and re-check the public URL.
   refuses otherwise), and whether the hub's `RELAY` still contains the relay.
 - Kuma: `lnbtc offered`, `lnbtc ok` and `lightning health` should stay green. The
   x402tip relay monitor is unaffected — the relay does not care who subscribes.
+  **Keyword monitors:** the new `/health` block contains the literal key
+  `omitted_5m.degraded`, so any inverted-keyword `degraded` monitor goes red
+  (the heartbeat reads "200 - OK, but keyword is present"). Use
+  `"status":"degraded"` for the any-degraded monitor, or for lnbtc only
+  `"rail":"lnbtc:000000000019d6689c085ae165831e93","status":"degraded"`.
+  `/health` is compact JSON, so the keywords contain no spaces.
 
 ---
 
@@ -295,14 +358,14 @@ Then recreate **prod** the same way and re-check the public URL.
 
 ## 10. Rollback
 
-**Credential only:** put `nwc_uri.0.3.0` back over `nwc_uri` (same `install -o
-root -g 1000 -m 640`), recreate. The old connection still exists until step 9.
+The 0.2.9 rollback is retired: its token was deleted 2026-11-14 and the 0.3.0
+connections were revoked 2026-12-16. **The rollback for 0.3.1 is the 0.3.0
+digest** `bitcryptic/mdf-reference-server@sha256:60afaa2732304116369ae761009a0ca00f69c65c6c4054da723ad9f3a6815e44`,
+with the same `mdf.yaml` and the current connections: recreate the container on
+that digest. 0.3.0 ignores the two new config keys, so the same `mdf.yaml` works
+on both versions — that is deliberate, and it makes the rollback one step.
 
-**Image:** recreate on
-`bitcryptic/mdf-reference-server@sha256:60afaa2732304116369ae761009a0ca00f69c65c6c4054da723ad9f3a6815e44`
-(0.3.0). 0.3.0 ignores the two new config keys, so the same `mdf.yaml` works on
-both versions — that is deliberate, and it makes the rollback one step.
+The credential rollback copies (`nwc_uri.0.3.0`) and the old relay URIs are
+removed in step 9; there is no credential-only rollback after acceptance.
 
-**Relay:** if the relay is the problem, the old URI files point at Alby's public
-relays and are the fastest way back. Do not edit the URI by hand; restore the
-file.
+**ACL:** remove the one grant.
