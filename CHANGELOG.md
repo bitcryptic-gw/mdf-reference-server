@@ -2,7 +2,7 @@
 
 ## 0.3.2 — pooled Valkey mint gate
 
-_Release candidate `0.3.2-rc.1` (2026-12-17). Tests: 427 passing, 0 failing (`bun run test`)._
+_Released 2026-12-17. Tests: 427 passing, 0 failing (`bun run test`)._
 
 Server-only release: no spec change, no new `mdf.yaml` keys, no new dependency.
 One unpaid `lnbtc` 402 now makes **one awaited Valkey round trip** (down from
@@ -49,6 +49,20 @@ unpaid requests per run, 0.3.1 (`af8306e`) vs 0.3.2: handler median/p95
 3 AUTHs and 3 EVALs per request** (two awaited calls plus background adopt);
 0.3.2 makes **0 connections and 0 AUTHs after the first** and **one awaited
 gate EVAL plus one background adopt EVAL per request** on the same socket.
+
+### Live acceptance (Stage B, 2026-12-17)
+
+On the live demo, `0.3.2-rc.1` (released byte-identically as `0.3.2` on
+2026-12-17) passed Stage B from the same egress as 0.3.1 Stage B (like-for-like):
+external `/micropayment/intro` median **447 ms (p95 594)** vs 0.3.1's 648 ms
+(p95 696); prod server handler median **345 ms** vs 560 ms; syd handler median
+**332 ms** vs 656 ms. Valkey established connections stayed steady at **1 per
+host** (no per-request growth). A live 1-sat payment settled (HTTP 200,
+`PAYMENT-RESPONSE` with the payment hash and no `payer`), and the identical
+replay was refused (`402 replay_rejected`) on both demo hosts. Ten unpaid
+challenges produced ten distinct 533-character invoices with one constant
+`requestHash`; no 5xx and no mint timeouts. See
+`mdf-reference-server-0-3-2-live-acceptance-2026-12-17`.
 
 ## 0.3.1 — a cheap and bounded lnbtc mint path
 

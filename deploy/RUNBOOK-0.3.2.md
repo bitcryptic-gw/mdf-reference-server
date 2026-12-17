@@ -131,6 +131,12 @@ window.
   `ok` / `auth` / `unreachable`. Kuma monitors need no edit.
 - No `mdf.yaml`, content, ACL, secret, connection or template-mount changes.
 
+**As run (2026-12-17, Gary):** the no-start config validation passed on both
+hosts with a digest check (`mdf.yaml` and content unchanged), **syd then prod**
+were recreated via the Unraid UI (Repository tag only), and `/health` reports
+**version 0.3.2** on both hosts. No ACL, secret, connection, `mdf.yaml`,
+content or Kuma change was needed.
+
 Stage B acceptance (live requests, paid payment/replay, Kuma/drift/x402tip) is
 a separate brief after Gary reviews this rc.
 
@@ -143,8 +149,8 @@ current connections:
 
 `bitcryptic/mdf-reference-server@sha256:b03776aad6976e0812077d75d28abf57c87ddc50e5482ee7deab971a6498ba65`
 
-No credential, config or ACL change is needed for rollback; 0.3.1 ignores the
-0.3.2 client internally and uses the same Valkey keys and scripts as before.
+No credential, config or ACL change is needed for rollback; 0.3.1 uses the same
+Valkey keys and data layout, so a rollback needs no store change.
 
 ---
 
