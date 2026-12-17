@@ -30,6 +30,18 @@ export interface RespReply {
   value?: string;
 }
 
+export type ValkeyHealth = "ok" | "auth" | "unreachable";
+
+/**
+ * The command surface the mint budget needs. The replay and token stores keep
+ * the fresh-connection ValkeyClient; the mint budget uses PooledValkeyClient.
+ */
+export interface ValkeyCommandClient {
+  run(args: string[]): Promise<RespReply>;
+  ping(): Promise<ValkeyHealth>;
+  close?(): void;
+}
+
 /** Does a RESP error mean "you are not authenticated" rather than "no server"? */
 export function isAuthError(message: string | undefined): boolean {
   return !!message && /^(NOAUTH|WRONGPASS)/.test(message);
