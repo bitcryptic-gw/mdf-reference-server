@@ -150,8 +150,7 @@ function makeLoaded(options: { dual?: boolean } = {}): LoadedConfig {
           },
           limiter: { tryTake: () => ({ ok: true }) },
           budget: {
-            takeGlobal: async () => "ok",
-            reserve: async () => "ok",
+            gate: async () => "ok",
             adopt: async () => {},
             release: async () => {},
             outstanding: async () => 0,

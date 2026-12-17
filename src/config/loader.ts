@@ -46,7 +46,7 @@ import { NwcClient } from "../payment/lnbtc/nwc.ts";
 import { LnbtcGate } from "../payment/lnbtc/availability.ts";
 import { ClientMintLimiter } from "../payment/rate-limit.ts";
 import { ValkeyMintBudget, MemoryMintBudget, type MintBudget } from "../payment/lnbtc/mint-budget.ts";
-import { ValkeyClient } from "../payment/lnbtc/valkey.ts";
+import { PooledValkeyClient } from "../payment/lnbtc/pooled-valkey.ts";
 import { MintMetrics } from "../payment/lnbtc/metrics.ts";
 import { FacilitatorPool as Pool } from "../payment/facilitator.ts";
 import type { LightningBreaker } from "../payment/breaker.ts";
@@ -452,7 +452,7 @@ export function loadConfig(options: LoadOptions | string = "./mdf.yaml"): Loaded
         }
         const { host, port } = parseValkeyUrl(config.valkey.url);
         return new ValkeyMintBudget(
-          new ValkeyClient({
+          new PooledValkeyClient({
             host,
             port,
             password: valkeyPassword,
