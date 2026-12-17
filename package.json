@@ -1,6 +1,6 @@
 {
   "name": "mdf-server",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "MDF \u2014 Markdown First reference implementation",
   "type": "module",
   "scripts": {
