@@ -87,8 +87,7 @@ function lnbtcRuntime(available: boolean, breakerOpen = false): LnbtcRuntime {
     invoiceExpirySeconds: 300,
     maxOutstanding: 240,
     budget: {
-      takeGlobal: async () => "ok",
-      reserve: async () => "ok",
+      gate: async () => "ok",
       adopt: async () => {},
       release: async () => {},
       outstanding: async () => 3,

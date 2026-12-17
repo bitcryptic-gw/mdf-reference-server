@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.3.2 — pooled Valkey mint gate
+
+_Released 2026-12-17. Tests: 427 passing, 0 failing (`bun run test`)._
+
+Server-only release: no spec change, no new `mdf.yaml` keys, no new dependency.
+One unpaid `lnbtc` 402 now makes **one awaited Valkey round trip** (down from
+two fresh-connection calls, six serial round trips).
+
+### Changed
+
+- **One atomic mint-gate `EVAL`.** The global token bucket and the outstanding-invoice cap
+  are checked and updated in one Lua script over `mdf:lnbtc:mint_budget` and
+  `mdf:lnbtc:outstanding`. It returns `ok`, `limited` or `capacity` (or
+  `unavailable` on any store error), and the attempt-log outcomes and
+  `Retry-After` hints are unchanged from 0.3.1. **Behaviour change:** 0.3.1 spent
+  a budget token before the cap check even when the cap then refused; 0.3.2
+  checks the cap first and does not consume a token on a capacity refusal.
+- **The mint budget uses a pooled, pipelined Valkey client.** One long-lived
+  socket per process, AUTH once per connection, FIFO replies, 2 s connect and
+  command deadlines, pending-queue cap 64, receive-buffer cap 64 KiB, TCP
+  keepalive, and reconnect backoff 250 ms doubling to 8 s. On any timeout,
+  socket error/close, protocol error or buffer overflow the socket is destroyed
+  and **every** pending command fails as `unavailable`; nothing is retried. The
+  background `adopt`/`release` calls now ride the same socket.
+- **Mixed-version rolling deploy is safe.** Key names, HASH fields (`tokens`/`ts`),
+  ZSET members/scores and TTL arithmetic are unchanged from 0.3.1, so a 0.3.1
+  and a 0.3.2 host share one budget and one cap during the overlap (covered by
+  interleaved-script tests against a real `valkey-server`).
+
+### Unchanged
+
+- **Replay and token stores stay on the fresh-connection `ValkeyClient`.** They
+  are on the paid path, not the unpaid hot path, and the replay `SET NX` is
+  exactly where "unavailable must be unambiguous" matters most. Pooling them is
+  a possible later change and needs its own ambiguity analysis.
+- `/health` still distinguishes `ok` / `auth` / `unreachable` for the mint store;
+  replay and token store health checks are unchanged. The memory fallback
+  (`MemoryMintBudget`) implements the same gate semantics, including no token
+  consumed at capacity.
+
+### Local acceptance (Stage A, delay proxy)
+
+Under a Bun TCP proxy in front of local Valkey (44 ms or 62 ms each way), 21
+unpaid requests per run, 0.3.1 (`af8306e`) vs 0.3.2: handler median/p95
+**384 / 388 ms** → **106 / 107 ms** (44 ms profile) and **527 / 535 ms** →
+**141 / 147 ms** (62 ms profile). Before warm-up, 0.3.1 made **3 connections,
+3 AUTHs and 3 EVALs per request** (two awaited calls plus background adopt);
+0.3.2 makes **0 connections and 0 AUTHs after the first** and **one awaited
+gate EVAL plus one background adopt EVAL per request** on the same socket.
+
+### Live acceptance (Stage B, 2026-12-17)
+
+On the live demo, `0.3.2-rc.1` (released byte-identically as `0.3.2` on
+2026-12-17) passed Stage B from the same egress as 0.3.1 Stage B (like-for-like):
+external `/micropayment/intro` median **447 ms (p95 594)** vs 0.3.1's 648 ms
+(p95 696); prod server handler median **345 ms** vs 560 ms; syd handler median
+**332 ms** vs 656 ms. Valkey established connections stayed steady at **1 per
+host** (no per-request growth). A live 1-sat payment settled (HTTP 200,
+`PAYMENT-RESPONSE` with the payment hash and no `payer`), and the identical
+replay was refused (`402 replay_rejected`) on both demo hosts. Ten unpaid
+challenges produced ten distinct 533-character invoices with one constant
+`requestHash`; no 5xx and no mint timeouts. See
+`mdf-reference-server-0-3-2-live-acceptance-2026-12-17`.
+
 ## 0.3.1 — a cheap and bounded lnbtc mint path
 
 _Released 2026-12-17. Tests: 413 passing, 0 failing (`bun run test`)._

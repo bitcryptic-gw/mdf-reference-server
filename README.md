@@ -6,7 +6,7 @@ A self-hostable server that serves markdown natively to AI agents via HTTP conte
 
 **Live demo:** https://mdf-demo.bitcryptic.com
 **Spec:** https://github.com/bitcryptic-gw/mdf (v0.3.1)
-**Status:** server **0.3.1** — the x402 v2 hard cut, plus a cheap and bounded Lightning mint path. Two rails are live in production: USDC on Base (`exact`, `eip155:8453`) settled through x402 v2 facilitators, and Bitcoin Lightning (`exact`, `lnbtc`) with invoices minted over NWC and preimages verified locally. There is no v1 mode: `X-PAYMENT` and L402 are not supported. See [CHANGELOG.md](CHANGELOG.md).
+**Status:** server **0.3.2** — the x402 v2 hard cut, the cheap and bounded Lightning mint path, and the pooled Valkey mint gate (one awaited round trip per unpaid challenge). Two rails are live in production: USDC on Base (`exact`, `eip155:8453`) settled through x402 v2 facilitators, and Bitcoin Lightning (`exact`, `lnbtc`) with invoices minted over NWC and preimages verified locally. There is no v1 mode: `X-PAYMENT` and L402 are not supported. See [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -142,7 +142,7 @@ pricing:
 
 **Lightning (`exact`, `lnbtc`).** Invoices are minted over Nostr Wallet Connect (`make_invoice`) with the request's description hash and an expiry equal to `payment.max_timeout_seconds`, and preimages are verified locally. Replays are refused across instances and restarts through the shared Valkey store. The NWC connection must not hold a spending permission: a credential that reports `pay_invoice`, `pay_keysend`, or any method outside the invoice-minting allowlist makes the process **exit 1** at startup. An unreachable relay or wallet is different — the process starts with the rail degraded and re-checks on the invoice breaker's backoff. The rail is advertised only once the receiver node key is known (from `get_info` or `lightning.node_pubkey`).
 
-Minting is **pooled and bounded** (0.3.1). One WebSocket per relay lives for the life of the process and carries many requests, each its own subscription, matched to its own response by request id. The whole `make_invoice` is bounded by `lightning.nwc.mint_timeout_ms` (default 2 s); on expiry the rail is omitted, the timeout is counted, and a late invoice is discarded. A mint timeout or error opens the invoice breaker, and while it is open no mint is attempted; recovery is proven by one probe mint, because `get_info` alone answers happily from a wallet whose invoice path is stalled.
+Minting is **pooled and bounded** (0.3.1); since 0.3.2 the shared mint budget and outstanding cap run in one atomic `EVAL` on a long-lived pipelined Valkey socket, so an unpaid challenge makes one awaited store round trip and no connect/AUTH per request. One WebSocket per relay lives for the life of the process and carries many requests, each its own subscription, matched to its own response by request id. The whole `make_invoice` is bounded by `lightning.nwc.mint_timeout_ms` (default 2 s); on expiry the rail is omitted, the timeout is counted, and a late invoice is discarded. A mint timeout or error opens the invoice breaker, and while it is open no mint is attempted; recovery is proven by one probe mint, because `get_info` alone answers happily from a wallet whose invoice path is stalled.
 
 A degraded rail is left out of `accepts[]` and the other rails are unaffected. If no rail can be offered, the response is `503` with `Retry-After`, never a 402 with an empty `accepts[]`.
 
@@ -185,7 +185,7 @@ The token is scoped to that section and sent as `Authorization: Bearer <token>`.
 `/health` on the **main port** returns 200 while the content directory is readable and the data directory writable, 503 otherwise, with:
 
 - `status` — `ok` / `unavailable`
-- `version` — the server release version (`0.3.1`)
+- `version` — the server release version (`0.3.2`)
 - `rails[]` — one `{"rail":"<network>","status":"ok|degraded"}` per configured rail
 - `token_store` — `{"status":"ok"}` or `{"status":"unavailable","category":"auth|unreachable"}`
 - `replay_store` — same shape, present only when Valkey is configured
@@ -211,6 +211,7 @@ A Caddy snippet is in `caddy/Caddyfile`. Inside the compose network, proxy to `m
 | USDC on Base via v2 facilitator legs, on-chain confirmation | ✅ |
 | Lightning `lnbtc` via NWC, shared replay store | ✅ |
 | Pooled relay sockets, bounded mint, shared mint budget, mint counters | ✅ (0.3.1) |
+| Pooled Valkey mint gate (one awaited `EVAL` per unpaid challenge) | ✅ (0.3.2) |
 | Multi-rail sections (`/showcase/**`) | ✅ |
 | Token tier (`access: token`, Valkey-backed, idempotent issuance) | ✅ |
 | Per-rail `/health` | ✅ |

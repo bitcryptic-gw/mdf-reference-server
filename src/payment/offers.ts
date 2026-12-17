@@ -206,40 +206,29 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
       continue;
     }
 
-    // Shared global ceiling. Unreachable store = no mint: an unverifiable
-    // budget is not a budget, and this is the same fail-closed posture as the
-    // replay store.
-    const global = await lnbtc.budget.takeGlobal();
-    if (global === "unavailable") {
+    // Shared global ceiling and outstanding-invoice cap, in ONE atomic round
+    // trip. Unreachable store = no mint: an unverifiable budget is not a budget,
+    // and this is the same fail-closed posture as the replay store.
+    const handle = randomBytes(8).toString("hex");
+    // The slot lives a minute past the invoice so it cannot be released while
+    // the invoice is still payable.
+    const expiresAtMs = nowMs + options.ctx.maxTimeoutSeconds * 1000 + 60_000;
+    const gate = await lnbtc.budget.gate(handle, expiresAtMs);
+    if (gate === "unavailable") {
       lnbtc.metrics?.recordOmission("capacity");
       note("mint_budget_unavailable");
       omitted.push({ network: rail.network, reason: "mint_budget_unavailable" });
       retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 5);
       continue;
     }
-    if (global === "limited") {
+    if (gate === "limited") {
       lnbtc.metrics?.recordOmission("capacity");
       note("mint_capacity");
       omitted.push({ network: rail.network, reason: "mint_capacity" });
       retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 1);
       continue;
     }
-
-    // Outstanding-invoice ceiling, shared: this is what keeps a crawl from
-    // filling the receiver node's pending store.
-    const handle = randomBytes(8).toString("hex");
-    // The slot lives a minute past the invoice so it cannot be released while
-    // the invoice is still payable.
-    const expiresAtMs = nowMs + options.ctx.maxTimeoutSeconds * 1000 + 60_000;
-    const reserved = await lnbtc.budget.reserve(handle, expiresAtMs);
-    if (reserved === "unavailable") {
-      lnbtc.metrics?.recordOmission("capacity");
-      note("mint_budget_unavailable");
-      omitted.push({ network: rail.network, reason: "mint_budget_unavailable" });
-      retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 5);
-      continue;
-    }
-    if (reserved === "capacity") {
+    if (gate === "capacity") {
       lnbtc.metrics?.recordOmission("capacity");
       note("mint_capacity");
       omitted.push({ network: rail.network, reason: "mint_capacity" });

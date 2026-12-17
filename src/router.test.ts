@@ -1114,6 +1114,41 @@ await test("a degraded rail is logged as omitted_degraded on the 503 path", asyn
   assertEquals(attempt?.lnbtc, "omitted_degraded", "reason in the log");
 });
 
+await test("an unreachable mint store fails closed: lnbtc omitted, single-rail route 503 + Retry-After", async () => {
+  const config = makeLoaded({ lnbtc: "available" });
+  config.lnbtc!.budget = {
+    gate: async () => "unavailable" as const,
+    adopt: async () => {},
+    release: async () => {},
+    outstanding: async () => null,
+    health: async () => "unreachable" as const,
+    close: () => {},
+  };
+  const single = await captureLogs(() =>
+    handleRequest(
+      new Request("https://example.com/micropayment/intro", { headers: { Accept: "text/markdown" } }),
+      config
+    )
+  );
+  assertEquals(single.res.status, 503, "nothing offerable on the Lightning-only route");
+  assert(!!single.res.headers.get("retry-after"), "Retry-After accompanies the 503");
+  const singleAttempt = single.lines.find((l) => l.event === "payment_attempt");
+  assertEquals(singleAttempt?.lnbtc, "omitted_capacity", "0.3.1's mapping for mint_budget_unavailable");
+
+  const dual = await captureLogs(() =>
+    handleRequest(
+      new Request("https://example.com/showcase/dual-rail", { headers: { Accept: "text/markdown" } }),
+      config
+    )
+  );
+  assertEquals(dual.res.status, 402, "EVM rail still offerable");
+  const body = JSON.parse(await dual.res.text()) as { accepts: Array<{ network: string }> };
+  assertEquals(body.accepts.length, 1, "lnbtc omitted, eip155 unaffected");
+  assertEquals(body.accepts[0].network, "eip155:8453", "the surviving rail");
+  const dualAttempt = dual.lines.find((l) => l.event === "payment_attempt");
+  assertEquals(dualAttempt?.lnbtc, "omitted_capacity", "lnbtc outcome in the log");
+});
+
 await test("a paid retry may reuse its own invoice (the one dynamic field)", async () => {
   // The client paid the invoice it was offered; the server would mint a new one
   // for the retry. Settlement must follow the accepted invoice, not a fresh mint.

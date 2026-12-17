@@ -176,6 +176,7 @@ function shutdown(signal: string): void {
     JSON.stringify({ ts: new Date().toISOString(), event: "shutdown", signal })
   );
   loaded.lnbtc?.breakerRuntime?.stop();
+  loaded.lnbtc?.budget.close();
   loaded.replayStore?.close();
   loaded.tokenStore.close();
   mainServer.stop();

@@ -9,10 +9,12 @@
  * Run with: bun run src/payment/offers.test.ts
  */
 
+import { createServer } from "node:net";
 import { LnbtcGate } from "./lnbtc/availability.ts";
 import { buildOffers, type BuildOffersOptions } from "./offers.ts";
 import { ClientMintLimiter } from "./rate-limit.ts";
-import { MemoryMintBudget } from "./lnbtc/mint-budget.ts";
+import { MemoryMintBudget, ValkeyMintBudget } from "./lnbtc/mint-budget.ts";
+import { PooledValkeyClient } from "./lnbtc/pooled-valkey.ts";
 import type { PriceEntryConfig, RequirementContext } from "./rails.ts";
 
 let passed = 0;
@@ -347,8 +349,7 @@ await test("omissions are counted by reason", async () => {
 await test("the outstanding cap is checked before the hub is called", async () => {
   let mints = 0;
   const budget = {
-    takeGlobal: async () => "ok" as const,
-    reserve: async () => "capacity" as const,
+    gate: async () => "capacity" as const,
     adopt: async () => {},
     release: async () => {},
     outstanding: async () => 240,
@@ -375,8 +376,7 @@ await test("the outstanding cap is checked before the hub is called", async () =
 await test("an unreachable budget store fails closed", async () => {
   let mints = 0;
   const budget = {
-    takeGlobal: async () => "unavailable" as const,
-    reserve: async () => "ok" as const,
+    gate: async () => "unavailable" as const,
     adopt: async () => {},
     release: async () => {},
     outstanding: async () => null,
@@ -401,9 +401,8 @@ await test("an unreachable budget store fails closed", async () => {
 
 await test("a successful mint adopts its slot, a failed one releases it", async () => {
   const calls: string[] = [];
-  const budget = (reserve: "ok" | "capacity", fail = false) => ({
-    takeGlobal: async () => "ok" as const,
-    reserve: async () => reserve,
+  const budget = (gate: "ok" | "capacity", fail = false) => ({
+    gate: async () => gate,
     adopt: async (_handle: string, hash: string) => {
       calls.push(`adopt:${hash}`);
     },
@@ -442,6 +441,116 @@ await test("a successful mint adopts its slot, a failed one releases it", async 
   });
   await Promise.resolve();
   assert(calls.some((c) => c.startsWith("release:")), `released the placeholder: ${calls.join(",")}`);
+});
+
+await test("one unpaid 402 does ONE awaited gate EVAL and no reconnect/AUTH after the first", async () => {
+  // Count at the stub Valkey server: connections, AUTHs and gate EVALs (2 keys).
+  // The background adopt EVAL (1 key) is deliberately held: the offer must
+  // still return, proving adopt is not awaited on the request path.
+  let connections = 0;
+  let auths = 0;
+  let gateEvals = 0;
+  let adoptEvals = 0;
+  const heldAdopts: Array<{ write: (data: string) => void }> = [];
+  const server = createServer((socket) => {
+    connections++;
+    let buffer = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      for (;;) {
+        if (buffer.length === 0 || buffer[0] !== 0x2a) return;
+        const lineEnd = buffer.indexOf("\r\n");
+        if (lineEnd === -1) return;
+        const count = Number(buffer.subarray(1, lineEnd).toString());
+        let offset = lineEnd + 2;
+        const args: string[] = [];
+        let complete = true;
+        for (let i = 0; i < count; i++) {
+          if (buffer[offset] !== 0x24) return;
+          const lenEnd = buffer.indexOf("\r\n", offset);
+          if (lenEnd === -1) return;
+          const len = Number(buffer.subarray(offset + 1, lenEnd).toString());
+          const start = lenEnd + 2;
+          if (buffer.length < start + len + 2) {
+            complete = false;
+            break;
+          }
+          args.push(buffer.subarray(start, start + len).toString("utf8"));
+          offset = start + len + 2;
+        }
+        if (!complete) return;
+        buffer = buffer.subarray(offset);
+        const cmd = args[0].toUpperCase();
+        if (cmd === "AUTH") {
+          auths++;
+          socket.write("+OK\r\n");
+        } else if (cmd === "EVAL") {
+          const numKeys = args[2];
+          if (numKeys === "2") {
+            gateEvals++;
+            socket.write(":1\r\n");
+          } else {
+            adoptEvals++;
+            heldAdopts.push(socket);
+          }
+        } else {
+          socket.write("+OK\r\n");
+        }
+      }
+    });
+  });
+  const port: number = await new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      resolve(typeof address === "object" && address ? address.port : 0);
+    });
+  });
+  const client = new PooledValkeyClient({
+    host: "127.0.0.1",
+    port,
+    password: "pw",
+    connectTimeoutMs: 500,
+    commandTimeoutMs: 1000,
+  });
+  const budget = new ValkeyMintBudget(client, { capacity: 10, perMinute: 60, maxOutstanding: 240 });
+  const releaseAdopts = () => {
+    for (const socket of heldAdopts) socket.write(":1\r\n");
+    heldAdopts.length = 0;
+  };
+  try {
+    const make = () =>
+      buildOffers({
+        entry: DUAL,
+        ctx: CTX,
+        binding: BINDING,
+        lnbtc: lnbtcConfig({
+          budget,
+          mint: async () => ({ invoice: "lnbc200n1p3minted", paymentHash: "ab".repeat(32) }),
+        }),
+      });
+    const first = await make();
+    eq(first.accepts.length, 2, "offer built while adopt reply is still held");
+    eq(connections, 1, "first request opens one connection");
+    eq(auths, 1, "AUTH once on that connection");
+    eq(gateEvals, 1, "one awaited gate EVAL");
+    await new Promise((r) => setTimeout(r, 10));
+    eq(adoptEvals, 1, "adopt rides the same connection, not awaited");
+    releaseAdopts();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const second = await make();
+    eq(second.accepts.length, 2, "second offer built");
+    await new Promise((r) => setTimeout(r, 10));
+    eq(connections, 1, "second request opens no new connection");
+    eq(auths, 1, "second request sends no AUTH");
+    eq(gateEvals, 2, "one gate EVAL per request");
+    eq(adoptEvals, 2, "adopt still fire-and-forget on the same socket");
+    releaseAdopts();
+    await new Promise((r) => setTimeout(r, 10));
+  } finally {
+    client.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 console.log("--------------------------------------------------");
