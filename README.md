@@ -6,7 +6,7 @@ A self-hostable server that serves markdown natively to AI agents via HTTP conte
 
 **Live demo:** https://mdf-demo.bitcryptic.com
 **Spec:** https://github.com/bitcryptic-gw/mdf (v0.3.1)
-**Status:** server **0.3.2** — the x402 v2 hard cut, the cheap and bounded Lightning mint path, and the pooled Valkey mint gate (one awaited round trip per unpaid challenge). Two rails are live in production: USDC on Base (`exact`, `eip155:8453`) settled through x402 v2 facilitators, and Bitcoin Lightning (`exact`, `lnbtc`) with invoices minted over NWC and preimages verified locally. There is no v1 mode: `X-PAYMENT` and L402 are not supported. See [CHANGELOG.md](CHANGELOG.md).
+**Status:** server **0.3.3** — the x402 v2 hard cut, the cheap and bounded Lightning mint path, the pooled Valkey mint gate (one awaited round trip per unpaid challenge), and a distinct operator label for a store-down mint gate (`omitted_store_unavailable`). Two rails are live in production: USDC on Base (`exact`, `eip155:8453`) settled through x402 v2 facilitators, and Bitcoin Lightning (`exact`, `lnbtc`) with invoices minted over NWC and preimages verified locally. There is no v1 mode: `X-PAYMENT` and L402 are not supported. See [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -160,7 +160,7 @@ Three mint ceilings, and they are deliberately in different places:
 
 Exhausting any of them omits the `lnbtc` rail, never the whole request. If the shared store cannot answer, the rail is omitted — the same fail-closed posture as the replay store.
 
-**Relay placement matters more than any other setting.** The mint is a round trip to the wallet over Nostr. On the demo, a relay next to Alby Hub took the external `lnbtc` 402 from a 1,774 ms median to a few hundred milliseconds (`mdf-lnbtc-mint-on-intent-phase1-2026-12-14`). Point the NWC URI at one relay (`deploy/nwc-relay-filter.sh`), put that relay near the hub, and keep the hub's `RELAY` list containing it. `deploy/RUNBOOK-0.3.1.md` has the ACL, connection and URI steps.
+**Relay placement matters more than any other setting.** The mint is a round trip to the wallet over Nostr. On the demo, a relay next to Alby Hub took the external `lnbtc` 402 from a 1,774 ms median to a few hundred milliseconds (`mdf-mint-on-intent-phase1-2026-12-14`). Point the NWC URI at one relay (`deploy/nwc-relay-filter.sh`), put that relay near the hub, and keep the hub's `RELAY` list containing it. `deploy/RUNBOOK-0.3.1.md` has the ACL, connection and URI steps.
 
 See `mdf.yaml` for a complete example, including the mint limits and breaker backoff.
 
@@ -185,12 +185,12 @@ The token is scoped to that section and sent as `Authorization: Bearer <token>`.
 `/health` on the **main port** returns 200 while the content directory is readable and the data directory writable, 503 otherwise, with:
 
 - `status` — `ok` / `unavailable`
-- `version` — the server release version (`0.3.2`)
+- `version` — the server release version (`0.3.3`)
 - `rails[]` — one `{"rail":"<network>","status":"ok|degraded"}` per configured rail
 - `token_store` — `{"status":"ok"}` or `{"status":"unavailable","category":"auth|unreachable"}`
 - `replay_store` — same shape, present only when Valkey is configured
 - `lightning` — breaker/gate detail, present only while that rail is degraded
-- `lnbtc` — mint counters, present when the rail is configured: `mints_5m`, `mint_timeouts_5m`, `omitted_5m` (by reason), `outstanding`, `max_outstanding`, `breaker`. An open breaker also marks the rail `degraded` in `rails[]`, so `/health` and the 402 agree.
+- `lnbtc` — mint counters, present when the rail is configured: `mints_5m`, `mint_timeouts_5m`, `omitted_5m` (by reason: `timeout`, `capacity`, `rate_limited`, `degraded`, `error`, `store_unavailable`), `outstanding`, `max_outstanding`, `breaker`. An open breaker also marks the rail `degraded` in `rails[]`, so `/health` and the 402 agree.
 
 A single degraded rail does not change the HTTP status, so a load balancer does not pull an instance that is still selling its other rails. The image's Docker `HEALTHCHECK` probes `/health`.
 
@@ -212,6 +212,7 @@ A Caddy snippet is in `caddy/Caddyfile`. Inside the compose network, proxy to `m
 | Lightning `lnbtc` via NWC, shared replay store | ✅ |
 | Pooled relay sockets, bounded mint, shared mint budget, mint counters | ✅ (0.3.1) |
 | Pooled Valkey mint gate (one awaited `EVAL` per unpaid challenge) | ✅ (0.3.2) |
+| Store-down mint-gate label (`omitted_store_unavailable`, `omitted_5m.store_unavailable`) | ✅ (0.3.3) |
 | Multi-rail sections (`/showcase/**`) | ✅ |
 | Token tier (`access: token`, Valkey-backed, idempotent issuance) | ✅ |
 | Per-rail `/health` | ✅ |
@@ -225,7 +226,7 @@ Conformance: the [MDF validator](https://github.com/bitcryptic-gw/mdf-validator)
 
 ```bash
 bun install
-bun run test        # 358 tests, 0 failures, as of c56651a
+bun run test        # 432 tests, 0 failures
 
 # Manual walk-through: starts its own server with throwaway config and secrets,
 # prints each response, never pays anything.

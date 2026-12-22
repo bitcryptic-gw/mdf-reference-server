@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.3.3 — distinct label for a store-down mint gate
+
+_Release candidate `0.3.3-rc.1` (2026-12-22). Tests: 432 passing, 0 failing (`bun run test`)._
+
+Server-only release: no spec change, no new `mdf.yaml` keys, no new dependency, no
+behaviour change. A mint-store outage no longer looks like a cap refusal in the
+attempt log or `/health`.
+
+### Changed
+
+- **Operator-visible label change (#115).** When the shared Valkey mint store is
+  unreachable or errors, `budget.gate()` returns `unavailable` and the attempt-log
+  outcome is now **`omitted_store_unavailable`** (was `omitted_capacity`). `/health`
+  counts it under **`omitted_5m.store_unavailable`**, a new key **appended** after
+  the existing `omitted_5m` keys; their order is unchanged. A genuine budget or
+  outstanding-cap refusal remains `omitted_capacity` / `omitted_5m.capacity`, and
+  `limited` is unchanged. Fail-closed behaviour is unchanged: `lnbtc` is omitted,
+  an lnbtc-only route answers `503` with `Retry-After: 5`, and EVM is unaffected.
+  Kuma monitors key on `"status":"degraded"` and the lnbtc-rail fragment, not on
+  `omitted_5m`/`capacity`, so no Kuma change is needed.
+
+### Tests
+
+- **lnbtc issuance ordering regression tests (#119), no behaviour change.** The
+  `exact`/`lnbtc` scheme's issuance rules are pinned by tests counting mints at
+  the stub wallet and gate calls at the stub store: (a) a valid paid retry
+  settles with 0 mints and 0 gate calls; (b) a replayed payload gets 402
+  `replay_rejected` with exactly 1 replacement mint, through the gate; (c) a
+  malformed payload (bad base64, wrong scheme, wrong binding) gets its 402 with
+  at most 1 mint through the gate, and a store-down gate means 0 mints and the
+  503 path; (d) validation runs before minting, asserted by call order. The
+  server already validated `PAYMENT-SIGNATURE` before building any offer, so no
+  production behaviour changed.
+
+### Docs
+
+- Corrected the broken libby doc-id citation in `README.md`, this changelog
+  and a source comment to `mdf-mint-on-intent-phase1-2026-12-14`, and refreshed
+  the README test count.
+- Added `deploy/RUNBOOK-0.3.3.md` and reference templates
+  `deploy/reference/my-mdf-server-{syd,prod}.0.3.3.xml`.
+
 ## 0.3.2 — pooled Valkey mint gate
 
 _Released 2026-12-17. Tests: 427 passing, 0 failing (`bun run test`)._
@@ -73,7 +115,7 @@ BOLT11 invoice bound to the request, exactly as `exact`/`lnbtc` requires. What
 changed is what one unpaid request costs, and what happens when the wallet
 misbehaves.
 
-Measured on the demo (`mdf-lnbtc-mint-on-intent-phase1-2026-12-14`,
+Measured on the demo (`mdf-mint-on-intent-phase1-2026-12-14`,
 `mdf-reference-server-0-3-1-live-acceptance-2026-12-16`): the `lnbtc` 402 went
 from a **1,774 ms median (p95 1,887 ms)** to **648 ms median (p95 696 ms)**.
 The Stage B measurement used a different egress IP from Phase 1, so it is not

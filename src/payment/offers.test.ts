@@ -14,6 +14,7 @@ import { LnbtcGate } from "./lnbtc/availability.ts";
 import { buildOffers, type BuildOffersOptions } from "./offers.ts";
 import { ClientMintLimiter } from "./rate-limit.ts";
 import { MemoryMintBudget, ValkeyMintBudget } from "./lnbtc/mint-budget.ts";
+import { MintMetrics } from "./lnbtc/metrics.ts";
 import { PooledValkeyClient } from "./lnbtc/pooled-valkey.ts";
 import type { PriceEntryConfig, RequirementContext } from "./rails.ts";
 
@@ -348,6 +349,7 @@ await test("omissions are counted by reason", async () => {
 
 await test("the outstanding cap is checked before the hub is called", async () => {
   let mints = 0;
+  const metrics = new MintMetrics({ now: () => 1_700_000_000_000 });
   const budget = {
     gate: async () => "capacity" as const,
     adopt: async () => {},
@@ -362,6 +364,7 @@ await test("the outstanding cap is checked before the hub is called", async () =
     binding: BINDING,
     lnbtc: lnbtcConfig({
       budget,
+      metrics,
       mint: async () => {
         mints++;
         return { invoice: "lnbc200n1p3minted", paymentHash: "aa".repeat(32) };
@@ -371,10 +374,15 @@ await test("the outstanding cap is checked before the hub is called", async () =
   eq(mints, 0, "no invoice was requested");
   eq(offer.accepts.length, 1, "eip155 unaffected");
   eq(offer.omitted[0].reason, "mint_capacity", "reason");
+  eq(offer.lnbtc?.outcome, "omitted_capacity", "cap refusal keeps its label");
+  const snap = metrics.snapshot(240);
+  eq(snap.omitted_5m.capacity, 1, "a genuine cap refusal counts as capacity");
+  eq(snap.omitted_5m.store_unavailable, 0, "not as a store outage");
 });
 
-await test("an unreachable budget store fails closed", async () => {
+await test("an unreachable budget store fails closed with its own outcome and counter", async () => {
   let mints = 0;
+  const metrics = new MintMetrics({ now: () => 1_700_000_000_000 });
   const budget = {
     gate: async () => "unavailable" as const,
     adopt: async () => {},
@@ -389,6 +397,7 @@ await test("an unreachable budget store fails closed", async () => {
     binding: BINDING,
     lnbtc: lnbtcConfig({
       budget,
+      metrics,
       mint: async () => {
         mints++;
         return { invoice: "lnbc200n1p3minted", paymentHash: "aa".repeat(32) };
@@ -396,7 +405,11 @@ await test("an unreachable budget store fails closed", async () => {
     }),
   });
   eq(mints, 0, "no mint without a verifiable budget");
-  eq(offer.omitted[0].reason, "mint_budget_unavailable", "reason");
+  eq(offer.omitted[0].reason, "mint_budget_unavailable", "fine-grained reason is unchanged");
+  eq(offer.lnbtc?.outcome, "omitted_store_unavailable", "a store outage gets its own log label");
+  const snap = metrics.snapshot(240);
+  eq(snap.omitted_5m.store_unavailable, 1, "counted as store_unavailable");
+  eq(snap.omitted_5m.capacity, 0, "not as a cap refusal");
 });
 
 await test("a successful mint adopts its slot, a failed one releases it", async () => {

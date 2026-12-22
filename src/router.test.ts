@@ -27,6 +27,8 @@ import { handleRequest } from "./router.ts";
 import { FacilitatorPool } from "./payment/facilitator.ts";
 import { LnbtcGate } from "./payment/lnbtc/availability.ts";
 import { MemoryMintBudget } from "./payment/lnbtc/mint-budget.ts";
+import { MemoryReplayStore } from "./payment/lnbtc/replay-store.ts";
+import { MintMetrics } from "./payment/lnbtc/metrics.ts";
 import { computeRequestHash } from "./payment/lnbtc/binding.ts";
 import { createHash } from "node:crypto";
 import { MemoryTokenStore, validateToken } from "./auth/token-store.ts";
@@ -1114,8 +1116,9 @@ await test("a degraded rail is logged as omitted_degraded on the 503 path", asyn
   assertEquals(attempt?.lnbtc, "omitted_degraded", "reason in the log");
 });
 
-await test("an unreachable mint store fails closed: lnbtc omitted, single-rail route 503 + Retry-After", async () => {
+await test("an unreachable mint store fails closed with its own outcome label and health counter", async () => {
   const config = makeLoaded({ lnbtc: "available" });
+  config.lnbtc!.metrics = new MintMetrics({ now: () => 1_700_000_000_000 });
   config.lnbtc!.budget = {
     gate: async () => "unavailable" as const,
     adopt: async () => {},
@@ -1131,9 +1134,13 @@ await test("an unreachable mint store fails closed: lnbtc omitted, single-rail r
     )
   );
   assertEquals(single.res.status, 503, "nothing offerable on the Lightning-only route");
-  assert(!!single.res.headers.get("retry-after"), "Retry-After accompanies the 503");
+  assertEquals(single.res.headers.get("retry-after"), "5", "Retry-After accompanies the 503");
   const singleAttempt = single.lines.find((l) => l.event === "payment_attempt");
-  assertEquals(singleAttempt?.lnbtc, "omitted_capacity", "0.3.1's mapping for mint_budget_unavailable");
+  assertEquals(
+    singleAttempt?.lnbtc,
+    "omitted_store_unavailable",
+    "a store-down gate has its own attempt-log outcome"
+  );
 
   const dual = await captureLogs(() =>
     handleRequest(
@@ -1146,7 +1153,21 @@ await test("an unreachable mint store fails closed: lnbtc omitted, single-rail r
   assertEquals(body.accepts.length, 1, "lnbtc omitted, eip155 unaffected");
   assertEquals(body.accepts[0].network, "eip155:8453", "the surviving rail");
   const dualAttempt = dual.lines.find((l) => l.event === "payment_attempt");
-  assertEquals(dualAttempt?.lnbtc, "omitted_capacity", "lnbtc outcome in the log");
+  assertEquals(dualAttempt?.lnbtc, "omitted_store_unavailable", "lnbtc outcome in the log");
+
+  const healthRes = await mute(() =>
+    handleRequest(new Request("https://example.com/health"), config)
+  );
+  const health = (await healthRes.json()) as {
+    lnbtc?: { omitted_5m?: Record<string, number> };
+  };
+  assertEquals(health.lnbtc?.omitted_5m?.store_unavailable, 2, "both requests counted");
+  assertEquals(health.lnbtc?.omitted_5m?.capacity, 0, "not counted as a cap refusal");
+  assertEquals(
+    Object.keys(health.lnbtc!.omitted_5m!).join(","),
+    "timeout,capacity,rate_limited,degraded,error,store_unavailable",
+    "existing keys keep their order; store_unavailable is appended"
+  );
 });
 
 await test("a paid retry may reuse its own invoice (the one dynamic field)", async () => {
@@ -1200,6 +1221,270 @@ await test("a paid retry may reuse its own invoice (the one dynamic field)", asy
   assertEquals(settlement.transaction, paymentHash, "settled on the accepted invoice's hash");
   assertEquals(settlement.network, LNBTC, "network");
   assert(!("payer" in settlement), "Lightning omits payer");
+});
+
+
+// ---------------------------------------------------------------------------
+// exact/lnbtc issuance ordering (#119 regression tests)
+// ---------------------------------------------------------------------------
+
+console.log("\nlnbtc issuance ordering\n");
+
+const FLOW_PREIMAGE = "22".repeat(32);
+
+function makeLnbtcPaidHeader(options: { scheme?: string } = {}): { header: string; paymentHash: string; bindingHash: string } {
+  const paymentHash = createHash("sha256")
+    .update(Buffer.from(FLOW_PREIMAGE, "hex"))
+    .digest("hex");
+  const binding = computeRequestHash({
+    method: "GET",
+    url: "https://example.com/micropayment/intro",
+    headers: { accept: "text/markdown" },
+    boundHeaders: ["accept"],
+  });
+  const accepted = {
+    scheme: options.scheme ?? "exact",
+    network: LNBTC,
+    amount: "1000",
+    asset: "BTC",
+    payTo: NODE,
+    maxTimeoutSeconds: 300,
+    extra: {
+      assetTransferMethod: "bolt11",
+      paymentFlow: "upfront",
+      invoice: "lnbc10n1pthisWasPaid",
+      requestHash: binding.requestHash,
+      requestBindingProfile: "http:1",
+      requestBindingParams: binding.requestBindingParams,
+    },
+  };
+  const payload = { x402Version: 2, accepted, payload: { preimage: FLOW_PREIMAGE } };
+  return {
+    header: Buffer.from(JSON.stringify(payload)).toString("base64"),
+    paymentHash,
+    bindingHash: binding.requestHash,
+  };
+}
+
+function makeLnbtcFlowConfig(options: { wrongBinding?: boolean } = {}) {
+  const config = makeLoaded({ lnbtc: "available" });
+  const counters = {
+    mints: 0,
+    gateCalls: 0,
+    gateResult: "ok" as "ok" | "limited" | "capacity" | "unavailable",
+    trace: [] as string[],
+  };
+  const { paymentHash, bindingHash } = makeLnbtcPaidHeader();
+  const decoded = {
+    currency: "bc" as const,
+    amountMsat: 1000,
+    timestamp: Math.floor(Date.now() / 1000) - 5,
+    expirySeconds: 300,
+    description: null,
+    descriptionHash: options.wrongBinding ? "00".repeat(32) : bindingHash,
+    paymentHash,
+    payeePubkeyField: NODE,
+    signingKey: NODE,
+    features: [],
+    fullyParsed: true,
+  };
+  config.lnbtc!.decodeInvoiceFrom = () => {
+    counters.trace.push("validate");
+    return decoded;
+  };
+  config.lnbtc!.client = {
+    makeInvoice: async () => {
+      counters.mints++;
+      counters.trace.push("mint");
+      const n = counters.mints;
+      return {
+        invoice: `lnbc10n1pstub${n}${"q".repeat(20)}`,
+        paymentHash: createHash("sha256").update(`replacement-${n}-${Date.now()}`).digest("hex"),
+      };
+    },
+  } as unknown as LnbtcRuntime["client"];
+  config.lnbtc!.budget = {
+    gate: async () => {
+      counters.gateCalls++;
+      counters.trace.push("gate");
+      return counters.gateResult;
+    },
+    adopt: async () => {},
+    release: async () => {},
+    outstanding: async () => 0,
+    health: async () => "ok" as const,
+    close: () => {},
+  };
+  const replayStore = new MemoryReplayStore();
+  config.lnbtc!.replay = {
+    claim: async (network: string, hash: string, ttlSeconds: number) => {
+      counters.trace.push("claim");
+      return replayStore.claim(network, hash, ttlSeconds);
+    },
+    health: async () => "ok" as const,
+    close: () => {},
+  };
+  return { config, counters };
+}
+
+function resetFlowCounters(counters: ReturnType<typeof makeLnbtcFlowConfig>["counters"]): void {
+  counters.mints = 0;
+  counters.gateCalls = 0;
+  counters.trace.length = 0;
+}
+
+await test("(a) a valid paid retry settles with 0 mints and 0 gate calls", async () => {
+  const { config, counters } = makeLnbtcFlowConfig();
+  const { header } = makeLnbtcPaidHeader();
+  const res = await request(
+    "/micropayment/intro",
+    { headers: { Accept: "text/markdown", "PAYMENT-SIGNATURE": header } },
+    config
+  );
+  assertEquals(res.status, 200, "paid retry is served");
+  assert(!!res.headers.get("payment-response"), "PAYMENT-RESPONSE is present");
+  assertEquals(counters.mints, 0, "no replacement invoice was minted");
+  assertEquals(counters.gateCalls, 0, "the mint gate was not consulted");
+  assert(
+    !counters.trace.includes("gate") && !counters.trace.includes("mint"),
+    `no gate or mint in the paid path: ${counters.trace.join(",")}`
+  );
+});
+
+await test("(b) a replayed payload gets 402 replay_rejected with exactly 1 mint through the gate", async () => {
+  const { config, counters } = makeLnbtcFlowConfig();
+  const { header } = makeLnbtcPaidHeader();
+  const first = await request(
+    "/micropayment/intro",
+    { headers: { Accept: "text/markdown", "PAYMENT-SIGNATURE": header } },
+    config
+  );
+  assertEquals(first.status, 200, "first use settles");
+  assertEquals(counters.mints, 0, "first use mints nothing");
+  assertEquals(counters.gateCalls, 0, "first use calls no gate");
+
+  resetFlowCounters(counters);
+  const replay = await request(
+    "/micropayment/intro",
+    { headers: { Accept: "text/markdown", "PAYMENT-SIGNATURE": header } },
+    config
+  );
+  const body = (await replay.json()) as { error?: string };
+  assertEquals(replay.status, 402, "replay is refused with a challenge");
+  assertEquals(body.error, "replay_rejected", "coarse error names the replay");
+  assertEquals(counters.mints, 1, "one replacement invoice is minted");
+  assertEquals(counters.gateCalls, 1, "the replacement mint went through one gate call");
+  assertEquals(
+    counters.trace.join(","),
+    "validate,claim,gate,mint",
+    "validation (including the replay claim) runs before the gate and mint"
+  );
+});
+
+await test("(c) a malformed payload gets its 402 with at most 1 mint, through the gate", async () => {
+  const cases: Array<{
+    name: string;
+    header: string;
+    config: ReturnType<typeof makeLnbtcFlowConfig>;
+    expectedTrace: string;
+    expectedError?: string;
+  }> = [
+    {
+      name: "bad base64",
+      header: "!!not base64!!",
+      config: makeLnbtcFlowConfig(),
+      expectedTrace: "gate,mint",
+      expectedError: "invalid_payment",
+    },
+    {
+      name: "wrong scheme",
+      header: makeLnbtcPaidHeader({ scheme: "upto" }).header,
+      config: makeLnbtcFlowConfig(),
+      expectedTrace: "gate,mint",
+      expectedError: "wrong_recipient",
+    },
+    {
+      name: "wrong binding",
+      header: makeLnbtcPaidHeader().header,
+      config: makeLnbtcFlowConfig({ wrongBinding: true }),
+      expectedTrace: "validate,gate,mint",
+      expectedError: "invalid_payment",
+    },
+  ];
+
+  for (const c of cases) {
+    const res = await request(
+      "/micropayment/intro",
+      { headers: { Accept: "text/markdown", "PAYMENT-SIGNATURE": c.header } },
+      c.config.config
+    );
+    const body = (await res.json()) as { error?: string };
+    assertEquals(res.status, 402, `${c.name}: 402 challenge`);
+    assertEquals(body.error, c.expectedError, `${c.name}: coarse error`);
+    assertEquals(c.config.counters.mints, 1, `${c.name}: at most one replacement mint`);
+    assertEquals(c.config.counters.gateCalls, 1, `${c.name}: mint went through the gate`);
+    assertEquals(
+      c.config.counters.trace.join(","),
+      c.expectedTrace,
+      `${c.name}: validation precedes gate and mint when validation ran`
+    );
+  }
+});
+
+await test("(c) a store-down gate on a malformed payload means 0 mints and the 503 path", async () => {
+  const { config, counters } = makeLnbtcFlowConfig();
+  counters.gateResult = "unavailable";
+  const { res, lines } = await captureLogs(() =>
+    handleRequest(
+      new Request("https://example.com/micropayment/intro", {
+        headers: { Accept: "text/markdown", "PAYMENT-SIGNATURE": "!!not base64!!" },
+      }),
+      config
+    )
+  );
+  assertEquals(res.status, 503, "nothing can be offered when the store is down");
+  assertEquals(res.headers.get("retry-after"), "5", "Retry-After accompanies the 503");
+  assertEquals(counters.mints, 0, "no invoice was minted");
+  assertEquals(counters.gateCalls, 1, "the gate was tried once");
+  assertEquals(counters.trace.join(","), "gate", "gate only, never mint");
+  const attempt = lines.find((l) => l.event === "payment_attempt");
+  assertEquals(attempt?.lnbtc, "omitted_store_unavailable", "store-down outcome label");
+});
+
+await test("(d) validation runs before minting, asserted by call order", async () => {
+  const wrongBinding = makeLnbtcFlowConfig({ wrongBinding: true });
+  const header = makeLnbtcPaidHeader().header;
+  const malformed = await request(
+    "/micropayment/intro",
+    { headers: { Accept: "text/markdown", "PAYMENT-SIGNATURE": header } },
+    wrongBinding.config
+  );
+  assertEquals(malformed.status, 402, "wrong-binding payload is rejected then challenged");
+  assertEquals(
+    wrongBinding.counters.trace.join(","),
+    "validate,gate,mint",
+    "wrong binding: decode/validate, then gate, then mint"
+  );
+
+  const replayFlow = makeLnbtcFlowConfig();
+  const hdr = makeLnbtcPaidHeader().header;
+  await request(
+    "/micropayment/intro",
+    { headers: { Accept: "text/markdown", "PAYMENT-SIGNATURE": hdr } },
+    replayFlow.config
+  );
+  resetFlowCounters(replayFlow.counters);
+  const replayed = await request(
+    "/micropayment/intro",
+    { headers: { Accept: "text/markdown", "PAYMENT-SIGNATURE": hdr } },
+    replayFlow.config
+  );
+  assertEquals(replayed.status, 402, "replay is challenged");
+  assertEquals(
+    replayFlow.counters.trace.join(","),
+    "validate,claim,gate,mint",
+    "replay: verify/claim, then gate, then mint"
+  );
 });
 
 

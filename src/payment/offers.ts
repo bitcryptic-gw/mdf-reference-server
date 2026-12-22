@@ -47,6 +47,7 @@ export type LnbtcAttemptOutcome =
   | "offered"
   | "omitted_timeout"
   | "omitted_capacity"
+  | "omitted_store_unavailable"
   | "omitted_rate_limited"
   | "omitted_degraded"
   | "omitted_error";
@@ -74,8 +75,9 @@ export function lnbtcOutcomeFor(reason: OmitReason): LnbtcAttemptOutcome {
     case "mint_timeout":
       return "omitted_timeout";
     case "mint_capacity":
-    case "mint_budget_unavailable":
       return "omitted_capacity";
+    case "mint_budget_unavailable":
+      return "omitted_store_unavailable";
     case "mint_rate_limited":
       return "omitted_rate_limited";
     case "lnbtc_degraded":
@@ -215,7 +217,7 @@ export async function buildOffers(options: BuildOffersOptions): Promise<Offer> {
     const expiresAtMs = nowMs + options.ctx.maxTimeoutSeconds * 1000 + 60_000;
     const gate = await lnbtc.budget.gate(handle, expiresAtMs);
     if (gate === "unavailable") {
-      lnbtc.metrics?.recordOmission("capacity");
+      lnbtc.metrics?.recordOmission("store_unavailable");
       note("mint_budget_unavailable");
       omitted.push({ network: rail.network, reason: "mint_budget_unavailable" });
       retryAfterSeconds = Math.max(retryAfterSeconds ?? 0, 5);

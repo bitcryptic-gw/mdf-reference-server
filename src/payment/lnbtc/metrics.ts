@@ -1,7 +1,7 @@
 /**
  * Mint observability: a five-minute rolling count of what the 402 did.
  *
- * The gap this closes is `mdf-lnbtc-mint-on-intent-phase1-2026-12-14`'s: the
+ * The gap this closes is `mdf-mint-on-intent-phase1-2026-12-14`'s: the
  * server could not say whether `lnbtc` was offered or why it was omitted, so the
  * rate the mint controls exist to bound was unmeasurable from outside. Counts
  * live in five one-minute buckets, so a snapshot is O(5) and memory is bounded
@@ -16,7 +16,8 @@ export type MintOmissionReason =
   | "capacity"
   | "rate_limited"
   | "degraded"
-  | "error";
+  | "error"
+  | "store_unavailable";
 
 export interface MintSnapshot {
   mints_5m: number;
@@ -38,7 +39,14 @@ function emptyBucket(): Bucket {
   return {
     mints: 0,
     timeouts: 0,
-    omitted: { timeout: 0, capacity: 0, rate_limited: 0, degraded: 0, error: 0 },
+    omitted: {
+      timeout: 0,
+      capacity: 0,
+      rate_limited: 0,
+      degraded: 0,
+      error: 0,
+      store_unavailable: 0,
+    },
   };
 }
 
