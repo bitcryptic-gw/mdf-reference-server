@@ -101,7 +101,14 @@ function lnbtcRuntime(available: boolean, breakerOpen = false): LnbtcRuntime {
       snapshot: (max: number) => ({
         mints_5m: 12,
         mint_timeouts_5m: 1,
-        omitted_5m: { timeout: 1, capacity: 2, rate_limited: 0, degraded: 0, error: 0 },
+        omitted_5m: {
+          timeout: 1,
+          capacity: 2,
+          rate_limited: 0,
+          degraded: 0,
+          error: 0,
+          store_unavailable: 1,
+        },
         max_outstanding: max,
       }),
     },
@@ -337,6 +344,12 @@ await test("the lnbtc block carries the mint counters and no identifiers", async
   assertEquals(body.lnbtc?.mints_5m, 12, "mints in the window");
   assertEquals(body.lnbtc?.mint_timeouts_5m, 1, "timeouts in the window");
   assertEquals(body.lnbtc?.omitted_5m?.capacity, 2, "omissions by reason");
+  assertEquals(body.lnbtc?.omitted_5m?.store_unavailable, 1, "store-down omissions are separate");
+  assertEquals(
+    Object.keys(body.lnbtc!.omitted_5m!).join(","),
+    "timeout,capacity,rate_limited,degraded,error,store_unavailable",
+    "existing keys keep their order; store_unavailable is appended"
+  );
   assertEquals(body.lnbtc?.outstanding, 3, "live invoices from the shared store");
   assertEquals(body.lnbtc?.max_outstanding, 240, "the configured ceiling");
   assertEquals(body.lnbtc?.breaker, "ok", "breaker state");

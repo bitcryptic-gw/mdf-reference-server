@@ -32,6 +32,7 @@ export type LnbtcOutcome =
   | "offered"
   | "omitted_timeout"
   | "omitted_capacity"
+  | "omitted_store_unavailable"
   | "omitted_rate_limited"
   | "omitted_degraded"
   | "omitted_error"
