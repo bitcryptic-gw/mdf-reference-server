@@ -144,10 +144,11 @@ lightning:
 # pool at x402.bitcryptic.com. The order is per instance and part of the deploy:
 #   mdf-server-syd  → [syd, public]   (this file)
 #   MDF-Server-Prod → [public, syd]   (reverse the two entries on that host)
+# Shared with x402tip since 2026-12-23 (MDF #63 step 5): the x402tip-fac pair.
 facilitator:
   legs:
-    - "http://mdf-facilitator-syd:8080"
-    - "http://mdf-facilitator-public:8080"
+    - "http://x402tip-facilitator-syd:8080"
+    - "http://x402tip-facilitator-public:8080"
   timeout_ms: 15000
   rpc:
     "eip155:8453": "https://mainnet.base.org"
